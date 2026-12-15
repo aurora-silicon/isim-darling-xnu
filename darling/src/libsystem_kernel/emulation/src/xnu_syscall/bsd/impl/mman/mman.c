@@ -539,9 +539,23 @@ long sys_mincore(void* addr, unsigned long len, unsigned char* vec)
 	// Linux fails an unaligned addr with EINVAL. Apple's sqlite fts3_tokenizer() checks
 	// every tokenizer method pointer with mincore(ptr, 8) and traps (ud2) on failure.
 	unsigned long page = 4096;
+#if defined(__aarch64__)
+	// arm64 hosts may use 16K or 64K pages: align to the host's page (Darling's vm_page_size follows it)
+	if (vm_page_size > page)
+		page = vm_page_size;
+#endif
 	unsigned long start = (unsigned long) addr & ~(page - 1);
 	len += (unsigned long) addr - start;
 	ret = LINUX_SYSCALL3(__NR_mincore, start, len, vec);
+#if defined(__aarch64__)
+	// vm_page_size not known yet (dyld's copy): try the larger arm64 page sizes
+	for (page = 16384; ret == -LINUX_EINVAL && page <= 65536; page *= 4) {
+		len += start;
+		start = (unsigned long) addr & ~(page - 1);
+		len -= start;
+		ret = LINUX_SYSCALL3(__NR_mincore, start, len, vec);
+	}
+#endif
 	if (ret < 0)
 		ret = errno_linux_to_bsd(ret);
 
