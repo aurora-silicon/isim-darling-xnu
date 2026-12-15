@@ -14,6 +14,8 @@
 #include <darling/emulation/common/simple.h>
 #include <darling/emulation/conversion/signal/duct_signals.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/unistd/close.h>
+#include <darling/emulation/conversion/mman/duct_mman.h>
+#include <darling/emulation/xnu_syscall/bsd/impl/mman/mman.h>
 #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
 
 #include <darlingserver/rpc-supplement.h>
@@ -185,11 +187,29 @@ retry:
 
 					// through uintptr_t: GCC sign-extends a 32-bit pointer converted to a 64-bit integer (ppc), and the server
 					// would write to the wrong address
-#ifdef __NR_mmap2
-					call_ret = (uintptr_t)LINUX_SYSCALL(__NR_mmap2, mmap_call->address, mmap_call->length, mmap_call->protection, mmap_call->flags, mmap_call->fd, mmap_call->offset / 4096);
-#else
-					call_ret = (uintptr_t)LINUX_SYSCALL(__NR_mmap, mmap_call->address, mmap_call->length, mmap_call->protection, mmap_call->flags, mmap_call->fd, mmap_call->offset);
+#if defined(__aarch64__) || defined(__arm64__)
+					if ((mmap_call->flags & (LINUX_MAP_FIXED | LINUX_MAP_FIXED_NOREPLACE)) &&
+							((uintptr_t)mmap_call->address >= DARWIN_ARM64_MMAP_LIMIT ||
+							 mmap_call->length > DARWIN_ARM64_MMAP_LIMIT - (uintptr_t)mmap_call->address)) {
+						call_ret = (uintptr_t)(long)-LINUX_EINVAL;
+					} else
 #endif
+					{
+#ifdef __NR_mmap2
+						call_ret = (uintptr_t)LINUX_SYSCALL(__NR_mmap2, mmap_call->address, mmap_call->length, mmap_call->protection, mmap_call->flags, mmap_call->fd, mmap_call->offset / 4096);
+#else
+						call_ret = (uintptr_t)LINUX_SYSCALL(__NR_mmap, mmap_call->address, mmap_call->length, mmap_call->protection, mmap_call->flags, mmap_call->fd, mmap_call->offset);
+#endif
+#if defined(__aarch64__) || defined(__arm64__)
+						if (!(mmap_call->flags & (LINUX_MAP_FIXED | LINUX_MAP_FIXED_NOREPLACE)) &&
+								(uintptr_t)call_ret < (uintptr_t)-4096 &&
+								((uintptr_t)call_ret >= DARWIN_ARM64_MMAP_LIMIT ||
+								 mmap_call->length > DARWIN_ARM64_MMAP_LIMIT - (uintptr_t)call_ret)) {
+							LINUX_SYSCALL(__NR_munmap, call_ret, mmap_call->length);
+							call_ret = (uintptr_t)__darling_arm64_mmap_low(mmap_call->length, mmap_call->protection, mmap_call->flags, mmap_call->fd, mmap_call->offset);
+						}
+#endif
+					}
 
 					if (mmap_call->fd >= 0) {
 						close_internal(mmap_call->fd);

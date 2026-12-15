@@ -405,10 +405,9 @@ static int prot_bsd_to_linux(int prot)
 
 #if defined(__aarch64__) || defined(__arm64__)
 /* XNU osfmk/mach/arm/vm_param.h: macOS MACH_VM_MAX_ADDRESS_RAW. */
-#define DARWIN_ARM64_MMAP_LIMIT 0x00007ffffe000000ULL
 #define LOW_VA_GRANULE 0x1000000ULL
 
-static void* mmap_low(unsigned long len, int prot, int flags, int fd, long pos)
+void* __darling_arm64_mmap_low(unsigned long len, int prot, int flags, int fd, long pos)
 {
 	/* Share the old Mach ANYWHERE fallback policy with direct BSD mappings. */
 	static uintptr_t next_low_vm_addr = 0x500000000ULL;
@@ -488,7 +487,7 @@ void* sys_mmap(void* start, unsigned long len, int prot, int flags, int fd, long
 			(uintptr_t)ret < (uintptr_t)-4096 &&
 			((uintptr_t)ret >= DARWIN_ARM64_MMAP_LIMIT || len > DARWIN_ARM64_MMAP_LIMIT - (uintptr_t)ret)) {
 		LINUX_SYSCALL2(__NR_munmap, ret, len);
-		ret = mmap_low(len, linux_prot, linux_flags, fd, pos);
+		ret = __darling_arm64_mmap_low(len, linux_prot, linux_flags, fd, pos);
 	}
 #endif
 
