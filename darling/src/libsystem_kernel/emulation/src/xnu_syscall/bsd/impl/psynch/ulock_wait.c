@@ -10,6 +10,7 @@
 #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/bsdthread/pthread_canceled.h>
 #include <darling/emulation/common/sigsafe_lock.h> // x86Sim
+#include <darling/emulation/xnu_syscall/mach/impl/mach_time.h>
 
 struct timespec
 {
@@ -155,9 +156,11 @@ long sys_ulock_wait2(uint32_t operation, void* addr, uint64_t value, uint64_t ti
 {
 	if (operation & XNU_ULF_DEADLINE)
 	{
-		struct timespec now;
-		LINUX_SYSCALL(__NR_clock_gettime, 1 /* CLOCK_MONOTONIC: Darling's mach_absolute_time, 1 ns ticks */, &now);
-		uint64_t n = (uint64_t) now.tv_sec * 1000000000ull + now.tv_nsec;
+		// (upstream Darling) the deadline is in mach_absolute_time units: nanoseconds on x86, ticks of the
+		// 125/3 timebase on arm64 (mach_time.h); compare it in the emulation's CLOCK_MONOTONIC nanoseconds
+		uint64_t n = darling_monotonic_ns();
+		if (timeout != 0)
+			timeout = darling_mach_to_ns(timeout);
 		if (timeout == 0)
 			timeout = 0;
 		else if (timeout <= n)

@@ -16,6 +16,7 @@
 #include <darling/emulation/linux_premigration/vchroot_expand.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/misc/fdpath.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/stat/fstatfs.h>
+#include <darling/emulation/xnu_syscall/bsd/helper/stat/guest_mount.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/dirent/getdirentries.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/unistd/dup.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/fcntl/open.h>
@@ -502,7 +503,8 @@ struct xnu_attrlist* alist, void *attributeBuffer, __SIZE_TYPE__ bufferSize, uns
 			// an FSNode for an executable. Use the directory of the fd's Linux path.
 			char procpath[32], lpath[GETATTR_PATH_MAX];
 			__simple_sprintf(procpath, "/proc/self/fd/%d", objfd);
-			long n = LINUX_SYSCALL(__NR_readlink, procpath, lpath, sizeof(lpath) - 1);
+			// readlinkat: arm64 Linux has no readlink
+			long n = LINUX_SYSCALL(__NR_readlinkat, LINUX_AT_FDCWD, procpath, lpath, sizeof(lpath) - 1);
 			if (n > 0)
 			{
 				lpath[n] = 0;
@@ -562,7 +564,9 @@ struct xnu_attrlist* alist, void *attributeBuffer, __SIZE_TYPE__ bufferSize, uns
 		getattr_put_u32(&p, (uint32_t) devid);
 	if (common & ATTR_CMN_FSID)
 	{
-		uint32_t fsid[2] = { (uint32_t) devid, 0 };
+		// { st_dev, 0 }: the f_fsid statfs/fstatfs report for this object (guest_mount_fsid builds both)
+		unsigned long long fsidval = guest_mount_fsid(devid);
+		uint32_t fsid[2] = { (uint32_t) fsidval, (uint32_t) (fsidval >> 32) };
 		getattr_put(&p, fsid, sizeof(fsid));
 	}
 	if (common & ATTR_CMN_OBJTYPE)
