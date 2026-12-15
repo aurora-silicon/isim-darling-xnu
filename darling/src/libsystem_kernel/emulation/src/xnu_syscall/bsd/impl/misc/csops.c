@@ -11,6 +11,13 @@
 #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
 #include <darlingserver/rpc.h>
 
+// arm64 Linux has no open(2); openat(AT_FDCWD, ...) is the same call
+#ifdef __NR_open
+#	define linux_open_path(path, flags, mode) LINUX_SYSCALL(__NR_open, path, flags, mode)
+#else
+#	define linux_open_path(path, flags, mode) LINUX_SYSCALL(__NR_openat, -100 /* AT_FDCWD */, path, flags, mode)
+#endif
+
 /*
  * x86Sim: csops / csops_audittoken backed by the target's code signature.
  *
@@ -98,7 +105,7 @@ static long load_signature(int pid, uint8_t** sig, uint32_t* size, struct sim_en
 	if (rv != 0)
 		return rv < 0 ? -ESRCH : -rv;
 
-	fd = LINUX_SYSCALL(__NR_open, path, LINUX_O_RDONLY | LINUX_O_CLOEXEC, 0);
+	fd = linux_open_path(path, LINUX_O_RDONLY | LINUX_O_CLOEXEC, 0);
 	if (fd < 0)
 		return -ENOENT;
 

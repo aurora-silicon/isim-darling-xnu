@@ -12,6 +12,13 @@
 #include <darling/emulation/xnu_syscall/bsd/impl/unistd/close.h>
 #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
 
+// arm64 Linux has no stat(2); newfstatat(AT_FDCWD, path, st, 0) is the same call
+#ifdef __NR_stat
+#	define linux_stat_path(path, st) LINUX_SYSCALL(__NR_stat, path, st)
+#else
+#	define linux_stat_path(path, st) LINUX_SYSCALL(__NR_newfstatat, -100 /* AT_FDCWD */, path, st, 0)
+#endif
+
 extern char *strtok_r(char *str, const char *delim, char **saveptr);
 extern unsigned long strlcpy(char* dst, const char* src, unsigned long size);
 
@@ -62,7 +69,7 @@ static int getfsstat_dev_is_mount(unsigned long long dev)
 		if (mnton == NULL)
 			continue;
 		statfs_unescape_mount_path(mnton);
-		if (LINUX_SYSCALL(__NR_stat, mnton, &st) == 0 && st.st_dev == dev)
+		if (linux_stat_path(mnton, &st) == 0 && st.st_dev == dev)
 		{
 			found = 1;
 			break;
@@ -144,7 +151,7 @@ long sys_getfsstat64(struct bsd_statfs64* buf, int bufsize, int flags)
 				// x86Sim: f_fsid = { st_dev, 0 } as in statfs/fstatfs: CFURL finds a file's volume
 				// (NSURLVolumeURLKey) by matching its fsid against this table.
 				struct linux_stat lst;
-				if (LINUX_SYSCALL(__NR_stat, (char*)buf[count].f_mntonname, &lst) == 0)
+				if (linux_stat_path((char*)buf[count].f_mntonname, &lst) == 0)
 					buf[count].f_fsid = (unsigned int) lst.st_dev;
 			}
 			{

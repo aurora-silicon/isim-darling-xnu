@@ -51,6 +51,13 @@ extern void free(void* ptr);
 #include <darling/emulation/conversion/stat/common.h>
 #include <darling/emulation/conversion/duct_errno.h>
 
+// arm64 Linux has no open(2); openat(AT_FDCWD, ...) is the same call
+#ifdef __NR_open
+#	define linux_open_path(path, flags, mode) LINUX_SYSCALL(__NR_open, path, flags, mode)
+#else
+#	define linux_open_path(path, flags, mode) LINUX_SYSCALL(__NR_openat, -100 /* AT_FDCWD */, path, flags, mode)
+#endif
+
 #define LINUX_PR_SET_NAME 15
 
 static long _proc_pidinfo(int32_t pid, uint32_t flavor, uint64_t arg, void* buffer, int32_t bufsize);
@@ -435,7 +442,7 @@ uint32_t _proc_platform(int32_t pid)
 
 	if (dserver_rpc_get_executable_path(pid, path, sizeof(path), &fullLength) != 0)
 		return 0;
-	fd = LINUX_SYSCALL(__NR_open, path, LINUX_O_RDONLY | LINUX_O_CLOEXEC, 0);
+	fd = linux_open_path(path, LINUX_O_RDONLY | LINUX_O_CLOEXEC, 0);
 	if (fd < 0)
 		return 0;
 
@@ -494,7 +501,7 @@ static int _proc_exe_uuid(int32_t pid, unsigned char uuid[16])
 
 	if (dserver_rpc_get_executable_path(pid, path, sizeof(path), &fullLength) != 0)
 		return -1;
-	fd = LINUX_SYSCALL(__NR_open, path, LINUX_O_RDONLY | LINUX_O_CLOEXEC, 0);
+	fd = linux_open_path(path, LINUX_O_RDONLY | LINUX_O_CLOEXEC, 0);
 	if (fd < 0)
 		return -1;
 

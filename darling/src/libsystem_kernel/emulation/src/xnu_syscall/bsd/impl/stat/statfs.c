@@ -15,6 +15,13 @@
 #include <darling/emulation/common/bsdthread/per_thread_wd.h>
 #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
 
+// arm64 Linux has no stat(2); newfstatat(AT_FDCWD, path, st, 0) is the same call
+#ifdef __NR_stat
+#	define linux_stat_path(path, st) LINUX_SYSCALL(__NR_stat, path, st)
+#else
+#	define linux_stat_path(path, st) LINUX_SYSCALL(__NR_newfstatat, -100 /* AT_FDCWD */, path, st, 0)
+#endif
+
 #undef strlcpy
 
 extern char *strtok_r(char *str, const char *delim, char **saveptr);
@@ -145,7 +152,7 @@ int statfs_subvol_root(const char* linux_path, unsigned long long dev, char* out
 			plen--; // drop the '/' unless the parent is "/"
 		saved = cur[plen];
 		cur[plen] = 0;
-		if (LINUX_SYSCALL(__NR_stat, cur, &pst) != 0 || pst.st_dev != dev)
+		if (linux_stat_path(cur, &pst) != 0 || pst.st_dev != dev)
 		{
 			cur[plen] = saved;
 			break;
@@ -187,7 +194,7 @@ int statfs_extra_root(int i, char* out, unsigned long outsize, unsigned long lon
 		vc.flags = VCHROOT_FOLLOW;
 		vc.dfd = get_perthread_wd();
 		strcpy(vc.path, "/");
-		if (vchroot_expand(&vc) < 0 || LINUX_SYSCALL(__NR_stat, vc.path, &st) != 0
+		if (vchroot_expand(&vc) < 0 || linux_stat_path(vc.path, &st) != 0
 			|| statfs_subvol_root(vc.path, st.st_dev, out, outsize) != 0)
 		{
 			out[0] = 0;
@@ -321,7 +328,7 @@ void statfs_fill_mount_info(const char* linux_path, unsigned long long dev, stru
 	{
 		struct linux_stat mst;
 		char root[1024];
-		if (LINUX_SYSCALL(__NR_stat, best, &mst) == 0 && mst.st_dev != dev
+		if (linux_stat_path(best, &mst) == 0 && mst.st_dev != dev
 			&& statfs_subvol_root(linux_path, dev, root, sizeof(root)) == 0)
 		{
 			statfs_remember_subvol(root, dev);
@@ -362,7 +369,7 @@ long sys_statfs64(const char* path, struct bsd_statfs64* buf)
 
 	// x86Sim: f_fsid = { st_dev, 0 } as on Darwin, matching ATTR_CMN_FSID/ATTR_CMN_DEVID from
 	// getattrlist (callers compare them, and pass the fsid to fsgetpath/openbyid_np).
-	if (LINUX_SYSCALL(__NR_stat, vc.path, &lst) == 0)
+	if (linux_stat_path(vc.path, &lst) == 0)
 		buf->f_fsid = (unsigned int) lst.st_dev;
 	else
 		lst.st_dev = 0;
