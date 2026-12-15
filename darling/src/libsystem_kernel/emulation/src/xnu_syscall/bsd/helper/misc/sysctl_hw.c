@@ -1,4 +1,5 @@
 #include <darling/emulation/xnu_syscall/bsd/helper/misc/sysctl_hw.h>
+#include <mach/vm_page_size.h>
 
 #include <mach/host_info.h>
 #include <mach/machine.h>
@@ -259,7 +260,9 @@ sysctl_handler(handle_pagesize)
 	}
 	else
 	{
-		*((int*) old) = 4096; // true on all Darling platforms
+		// the host's page (vm_page_size, from the commpage): 16 KiB on arm64 hosts such as Apple silicon running
+		// Linux, where a 4 KiB answer makes getpagesize() callers align mprotect/mmap to addresses Linux refuses
+		*((int*) old) = vm_page_size ? (int) vm_page_size : 4096;
 
 		// libc's sysconf passes in a `long` for the argument.
 		// Apple's code is actually wrong there because it doesn't check the returned size.
