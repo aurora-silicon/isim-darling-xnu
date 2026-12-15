@@ -212,7 +212,13 @@ void wqueue_entry_point_wrapper(void* self, int thread_port, void* stackaddr,
 	sigexc_thread_setup();
 	// x86Sim: remember where this thread entered _start_wqthread, so a reused thread can
 	// re-enter on the same (empty) stack, see wqueue_entry_point_asm_jump_entry_stack
+#if defined(__x86_64__)
 	__asm__ __volatile__ ("movq %%rsp, %0" : "=r"(sp));
+#elif defined(__aarch64__) || defined(__arm64__)
+	__asm__ __volatile__ ("mov %0, sp" : "=r"(sp));
+#else
+	sp = 0;
+#endif
 	_pthread_setspecific_direct(__PTK_DARLING_WQ_ENTRY_SP, sp);
 	_pthread_setspecific_direct(__PTK_DARLING_WQ_FLAGS, reuse); // x86Sim: see wq_mgr_* in workq_kernreturn.c
 	set_thread_handles((uintptr_t) self);
@@ -227,6 +233,11 @@ void wqueue_entry_point_asm_jump_entry_stack(void* self, int thread_port, void* 
 		void* item, int reuse, int nevents) {
 	uintptr_t entry_sp = _pthread_getspecific_direct(__PTK_DARLING_WQ_ENTRY_SP);
 	_pthread_setspecific_direct(__PTK_DARLING_WQ_FLAGS, reuse); // x86Sim: see wq_mgr_* in workq_kernreturn.c
+#if !defined(__x86_64__)
+	// The aarch64 and i386 jumps already restart _start_wqthread on an empty stack (sp = self)
+	(void) entry_sp;
+	wqueue_entry_point_asm_jump(self, thread_port, stackaddr, item, reuse, nevents);
+#else
 	if (entry_sp == 0)
 		wqueue_entry_point_asm_jump(self, thread_port, stackaddr, item, reuse, nevents);
 
@@ -246,6 +257,7 @@ void wqueue_entry_point_asm_jump_entry_stack(void* self, int thread_port, void* 
 		"r"(arg1),"r"(arg2),"r"(arg3),"r"(arg4),"r"(arg5),"r"(arg6),
 		[sp] "r"(sp), [entry] "r"(entry)
 	);
+#endif
 	__builtin_unreachable();
 }
 

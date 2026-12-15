@@ -292,7 +292,7 @@ struct xnu_attrlist* alist, void *attributeBuffer, __SIZE_TYPE__ bufferSize, uns
 {
 	int rv;
 	struct linux_stat lst;
-	struct stat64 st;
+	darling_stat64_t st;
 	int objfd = -1; // O_PATH descriptor of the object, for its path and directory contents
 	char fullpath[GETATTR_PATH_MAX];
 	const char* name;
