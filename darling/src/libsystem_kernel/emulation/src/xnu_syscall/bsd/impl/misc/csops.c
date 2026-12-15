@@ -10,6 +10,7 @@
 #include <darling/emulation/conversion/fcntl/open.h>
 #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
 #include <darlingserver/rpc.h>
+#include <darling/emulation/xnu_syscall/bsd/impl/misc/proc_info.h> // x86Sim: darling_executable_path
 
 // arm64 Linux has no open(2); openat(AT_FDCWD, ...) is the same call
 #ifdef __NR_open
@@ -88,9 +89,9 @@ struct sim_ents
 	int fd;            // open executable when sections were found, else -1
 };
 
-static long load_signature(int pid, uint8_t** sig, uint32_t* size, struct sim_ents* ents)
+// path (1024 bytes) gets the executable's path whenever the result is not a darlingserver error (-ESRCH, ...)
+static long load_signature(int pid, uint8_t** sig, uint32_t* size, struct sim_ents* ents, char* path)
 {
-	char path[1024];
 	uint64_t fullLength = 0;
 	uint32_t hdr[8];
 	long long slice = 0;
@@ -101,9 +102,11 @@ static long load_signature(int pid, uint8_t** sig, uint32_t* size, struct sim_en
 	memset(ents, 0, sizeof(*ents));
 	ents->fd = -1;
 
-	rv = dserver_rpc_get_executable_path(pid, path, sizeof(path), &fullLength);
+	path[0] = '\0';
+	rv = darling_executable_path(pid, path, 1024, &fullLength);
 	if (rv != 0)
 		return rv < 0 ? -ESRCH : -rv;
+	path[1023] = '\0';
 
 	fd = linux_open_path(path, LINUX_O_RDONLY | LINUX_O_CLOEXEC, 0);
 	if (fd < 0)
@@ -349,14 +352,48 @@ static int in_runtime_root(const char* path)
 	return 0;
 }
 
+static uint32_t status_for_uncached(int pid, int* known);
+
+/*
+ * x86Sim: the status of the calling process itself is worked out once per process (its executable does not change
+ * until exec, which loads a new image): it took a darlingserver call, an open and a dozen preads every time.
+ * A forked child has another pid and works it out again. It is only kept once the executable was read (not while
+ * darlingserver has no path for the process yet, or the file could not be opened).
+ */
+static uint32_t self_status_flags;
+static int32_t self_status_pid;
+
 static uint32_t status_for(int pid)
+{
+	if (pid == sys_getpid())
+	{
+		if (__atomic_load_n(&self_status_pid, __ATOMIC_ACQUIRE) == pid)
+			return __atomic_load_n(&self_status_flags, __ATOMIC_RELAXED);
+		int known = 0;
+		uint32_t flags = status_for_uncached(pid, &known);
+		// every thread that gets here computes the same flags
+		if (known)
+		{
+			__atomic_store_n(&self_status_flags, flags, __ATOMIC_RELAXED);
+			__atomic_store_n(&self_status_pid, pid, __ATOMIC_RELEASE);
+		}
+		return flags;
+	}
+	int known;
+	return status_for_uncached(pid, &known);
+}
+
+static uint32_t status_for_uncached(int pid, int* known)
 {
 	uint8_t* sig = NULL;
 	uint32_t sigsize = 0, cdlen = 0, flags;
 	struct sim_ents ents;
 	const uint8_t* cd;
+	// load_signature asked darlingserver for the path already: status_for asked again for the runtime-root check
+	char path[1024];
 
-	long lr = load_signature(pid, &sig, &sigsize, &ents);
+	long lr = load_signature(pid, &sig, &sigsize, &ents, path);
+	*known = lr >= 0 && path[0] == '/';
 	if (lr < 0 || sig == NULL)
 	{
 		/*
@@ -366,10 +403,8 @@ static uint32_t status_for(int pid)
 		 * validated, platform binary). RunningBoard strips restricted entitlements of
 		 * anything else, and SpringBoard could not launch WidgetRenderer_Default.
 		 */
-		char path[1024];
-		uint64_t full = 0;
 		flags = CS_VALID | CS_SIGNED; // unsigned: what Darling always reported
-		if (lr >= 0 && dserver_rpc_get_executable_path(pid, path, sizeof(path), &full) == 0 && in_runtime_root(path))
+		if (lr >= 0 && in_runtime_root(path))
 		{
 			flags |= CSF_KILL | CSF_DYLD_PLATFORM | CSF_PLATFORM_BINARY;
 			if (ents.fd >= 0)
@@ -382,12 +417,10 @@ static uint32_t status_for(int pid)
 
 	flags = CS_VALID | CS_SIGNED | CSF_KILL | CSF_DYLD_PLATFORM;
 	cd = find_slot(sig, sigsize, CSSLOT_CODEDIRECTORY, &cdlen);
-	char rpath[1024];
-	uint64_t rfull = 0;
 	// x86Sim: simulator runtime binaries are ad-hoc signed without the platform field, yet run as
 	// platform binaries on a Mac (see the unsigned case above)
 	if ((cd != NULL && cdlen > 38 && cd[38] != 0) // CS_CodeDirectory.platform
-		|| (dserver_rpc_get_executable_path(pid, rpath, sizeof(rpath), &rfull) == 0 && in_runtime_root(rpath)))
+		|| in_runtime_root(path))
 		// x86Sim: not CS_PLATFORM_PATH (a real simulator's SpringBoard has only "platform binary",
 		// launchctl procinfo): RunningBoard strips restricted entitlements (primitiveattribute, ...)
 		// unless (status & (PLATFORM_PATH|PLATFORM_BINARY|VALID)) == PLATFORM_BINARY|VALID, so
@@ -432,7 +465,8 @@ long sys_csops(int pid, unsigned int ops, void* useraddr, size_t usersize) {
 	}
 
 	struct sim_ents ents;
-	ret = load_signature(pid, &sig, &sigsize, &ents);
+	char path[1024];
+	ret = load_signature(pid, &sig, &sigsize, &ents, path);
 	if (ents.fd >= 0 && (ops == CS_OPS_ENTITLEMENTS_BLOB || ops == CS_OPS_DER_ENTITLEMENTS_BLOB))
 	{
 		int which = ops == CS_OPS_DER_ENTITLEMENTS_BLOB;

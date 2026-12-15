@@ -19,6 +19,7 @@ extern int strncmp(const char* s1, const char* s2, __SIZE_TYPE__ n); // x86Sim
 #include <darling/emulation/xnu_syscall/bsd/helper/misc/host_platform.h>
 
 #include <darlingserver/rpc.h>
+#include <darling/emulation/xnu_syscall/bsd/impl/misc/proc_info.h> // x86Sim: darling_executable_path
 
 #ifndef isdigit
 #	define isdigit(c) (c >= '0' && c <= '9')
@@ -274,7 +275,7 @@ bool darling_process_name(int pid, char* out, unsigned long size)
 	if (size == 0)
 		return false;
 	// The Mach-O executable darlingserver recorded for the process (inherited by forked children)...
-	if (dserver_rpc_get_executable_path(pid, path, sizeof(path), &fullLength) != 0)
+	if (darling_executable_path(pid, path, sizeof(path), &fullLength) != 0)
 		return false; // darlingserver does not know it: host process or already gone
 	path[sizeof(path) - 1] = '\0';
 	base = path_basename(path);

@@ -429,6 +429,64 @@ long _proc_pidinfo(int32_t pid, uint32_t flavor, uint64_t arg, void* buffer, int
 static char fakeuuid[16];
 
 /*
+ * x86Sim: the executable path of the calling process. Every csops(), proc_pidpath(), process name and platform
+ * query of a process about itself asked darlingserver again: about half of the 50,000 get_executable_path calls
+ * of a boot to home were a process asking for its own path. It can only change on exec, which loads a new
+ * libsystem_kernel, so it is asked for once. self_exe_owner is the pid that fills the cache and self_exe_ready
+ * the pid it was filled for: a forked child has another pid, so it asks (and caches) again. Paths that do not
+ * fit, and the empty path of a process darlingserver has no executable for yet, are not cached.
+ */
+static char self_exe_path[1024];
+static uint64_t self_exe_full;
+static int32_t self_exe_owner;
+static int32_t self_exe_ready;
+
+static void copy_exe_path(char* path, size_t size, const char* from, uint64_t full)
+{
+	if (size == 0)
+		return;
+	size_t len = (full + 1 < size) ? full + 1 : size;
+	memcpy(path, from, len);
+}
+
+int darling_executable_path(int32_t pid, char* path, size_t size, uint64_t* full_length)
+{
+	int32_t self = sys_getpid();
+
+	if (pid != self)
+		return dserver_rpc_get_executable_path(pid, path, size, full_length);
+
+	if (__atomic_load_n(&self_exe_ready, __ATOMIC_ACQUIRE) == self)
+	{
+		copy_exe_path(path, size, self_exe_path, self_exe_full);
+		*full_length = self_exe_full;
+		return 0;
+	}
+
+	int32_t owner = __atomic_load_n(&self_exe_owner, __ATOMIC_RELAXED);
+	if (owner == self || !__atomic_compare_exchange_n(&self_exe_owner, &owner, self, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
+		return dserver_rpc_get_executable_path(pid, path, size, full_length); // another thread is filling it
+
+	uint64_t full = 0;
+	int rv = dserver_rpc_get_executable_path(pid, self_exe_path, sizeof(self_exe_path), &full);
+	if (rv == 0 && full > 0 && full < sizeof(self_exe_path) && self_exe_path[0] == '/')
+	{
+		self_exe_path[full] = '\0';
+		self_exe_full = full;
+		__atomic_store_n(&self_exe_ready, self, __ATOMIC_RELEASE);
+		copy_exe_path(path, size, self_exe_path, full);
+		*full_length = full;
+		return 0;
+	}
+
+	// not cacheable: let a later call try again
+	__atomic_store_n(&self_exe_owner, 0, __ATOMIC_RELEASE);
+	if (rv != 0)
+		return rv;
+	return dserver_rpc_get_executable_path(pid, path, size, full_length);
+}
+
+/*
  * x86Sim: the platform of a process (XNU's p_platform): LC_BUILD_VERSION of its main
  * executable (x86_64 slice), or the LC_VERSION_MIN_* equivalent. 0 if unknown.
  */
@@ -440,7 +498,7 @@ uint32_t _proc_platform(int32_t pid)
 	long long slice = 0;
 	int fd;
 
-	if (dserver_rpc_get_executable_path(pid, path, sizeof(path), &fullLength) != 0)
+	if (darling_executable_path(pid, path, sizeof(path), &fullLength) != 0)
 		return 0;
 	fd = linux_open_path(path, LINUX_O_RDONLY | LINUX_O_CLOEXEC, 0);
 	if (fd < 0)
@@ -499,7 +557,7 @@ static int _proc_exe_uuid(int32_t pid, unsigned char uuid[16])
 	long long slice = 0;
 	int fd, ret = -1;
 
-	if (dserver_rpc_get_executable_path(pid, path, sizeof(path), &fullLength) != 0)
+	if (darling_executable_path(pid, path, sizeof(path), &fullLength) != 0)
 		return -1;
 	fd = linux_open_path(path, LINUX_O_RDONLY | LINUX_O_CLOEXEC, 0);
 	if (fd < 0)
@@ -1861,7 +1919,7 @@ static long _proc_pidinfo_pathinfo(int32_t pid, void* buffer, int32_t bufsize)
 	struct vchroot_unexpand_args args;
 	uint64_t fullLength;
 
-	int rv = dserver_rpc_get_executable_path(pid, args.path, sizeof(args.path), &fullLength);
+	int rv = darling_executable_path(pid, args.path, sizeof(args.path), &fullLength);
 
 	if (rv < 0) 
 	{
