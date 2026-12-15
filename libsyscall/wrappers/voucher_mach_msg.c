@@ -59,6 +59,14 @@ voucher_mach_msg_clear(mach_msg_header_t *msg)
 	if (_libkernel_voucher_functions->voucher_mach_msg_clear) {
 		_libkernel_voucher_functions->voucher_mach_msg_clear(msg);
 	}
+#ifdef DARLING
+	else {
+		// x86Sim: with no libdispatch voucher callbacks registered (simulator runtimes), still drop the
+		// voucher from the header, as the simcompat stub this replaces did
+		msg->msgh_voucher_port = MACH_PORT_NULL;
+		msg->msgh_bits &= ~MACH_MSGH_BITS_VOUCHER_MASK;
+	}
+#endif
 }
 
 voucher_mach_msg_state_t

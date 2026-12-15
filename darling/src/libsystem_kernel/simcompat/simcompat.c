@@ -89,11 +89,8 @@ EXPORT mach_msg_return_t mach_msg2_internal(void* data, mach_msg_option64_t opti
 	return mr;
 }
 
-EXPORT void voucher_mach_msg_clear(mach_msg_header_t* msg)
-{
-	msg->msgh_voucher_port = MACH_PORT_NULL;
-	msg->msgh_bits &= ~MACH_MSGH_BITS_VOUCHER_MASK;
-}
+// voucher_mach_msg_clear: libsyscall/wrappers/voucher_mach_msg.c (upstream Darling), which keeps the behavior of
+// this stub when libdispatch has registered no voucher callbacks
 
 /* --- eventlinks and work intervals (used by os_workgroup) --------------- */
 
