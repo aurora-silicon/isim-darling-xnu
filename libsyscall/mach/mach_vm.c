@@ -162,6 +162,9 @@ extern kern_return_t __darling_x86sim_vm_map_copy(mach_port_name_t target, mach_
     mach_vm_size_t size, mach_vm_offset_t mask, int flags, mach_port_name_t object, memory_object_offset_t offset,
     vm_prot_t cur_protection);
 
+static kern_return_t __darling_vm_map_enforce_align(mach_port_name_t, mach_vm_address_t *,
+    mach_vm_size_t, mach_vm_offset_t, int, mem_entry_name_port_t, vm_prot_t, vm_prot_t, vm_inherit_t);
+
 kern_return_t
 mach_vm_map(
 	mach_port_name_t target,
@@ -193,6 +196,11 @@ mach_vm_map(
 	if (rv == MACH_SEND_INVALID_DEST) {
 		rv = _kernelrpc_mach_vm_map(target, address, size, mask, flags, object,
 		    offset, copy, cur_protection, max_protection, inheritance);
+	}
+
+	if (rv == KERN_SUCCESS) {
+		rv = __darling_vm_map_enforce_align(target, address, size, mask, flags, object,
+		    cur_protection, max_protection, inheritance);
 	}
 
 	int userTagFlags = flags & VM_FLAGS_ALIAS_MASK;
@@ -303,6 +311,13 @@ vm_map(
 
 	rv = _kernelrpc_vm_map(target, address, size, mask, flags, object,
 	    offset, copy, cur_protection, max_protection, inheritance);
+
+	if (rv == KERN_SUCCESS) {
+		mach_vm_address_t mach_addr = (mach_vm_address_t)*address;
+		rv = __darling_vm_map_enforce_align(target, &mach_addr, size, mask, flags, object,
+		    cur_protection, max_protection, inheritance);
+		*address = (vm_address_t)mach_addr;
+	}
 
 	if (__syscall_logger && rv == KERN_SUCCESS) {
 		int eventTypeFlags = stack_logging_type_vm_allocate | stack_logging_type_mapped_file_or_shared_mem;
@@ -423,4 +438,59 @@ vm_purgable_control(
 	           (mach_vm_offset_t) address,
 	           control,
 	           state);
+}
+
+// x86Sim: darlingserver's anonymous map path and the 47-bit low remap can hand back a region
+// that ignores the alignment mask. Callers such as the Dart VM ask vm_map for 512 KB pages
+// aligned to 512 KB and then find the page header by masking an interior pointer, so an
+// unaligned answer faults on the first heap access. When an anywhere mapping comes back
+// unaligned, map it again over-sized and trim both ends to the requested alignment.
+static kern_return_t
+__darling_vm_map_enforce_align(
+	mach_port_name_t target,
+	mach_vm_address_t *address,
+	mach_vm_size_t size,
+	mach_vm_offset_t mask,
+	int flags,
+	mem_entry_name_port_t object,
+	vm_prot_t cur_protection,
+	vm_prot_t max_protection,
+	vm_inherit_t inheritance)
+{
+	mach_vm_address_t base = 0, aligned, end, padded_end;
+	mach_vm_size_t padded;
+	mach_vm_size_t page_mask = vm_page_size ? (mach_vm_size_t)vm_page_size - 1 : 0;
+	kern_return_t rv;
+
+	if (!(flags & VM_FLAGS_ANYWHERE) || object != MEMORY_OBJECT_NULL ||
+	    mask == 0 || (*address & mask) == 0 || (mask & (mask + 1)) != 0) {
+		return KERN_SUCCESS;
+	}
+
+	size = (size + page_mask) & ~page_mask;
+	if (size == 0 || size > (mach_vm_size_t)-1 - mask - 1) {
+		return KERN_SUCCESS;
+	}
+	padded = size + mask + 1;
+
+	rv = mach_vm_map(target, &base, padded, 0, flags, MEMORY_OBJECT_NULL, 0, FALSE,
+	    cur_protection, max_protection, inheritance);
+	if (rv != KERN_SUCCESS) {
+		// keep the unaligned answer rather than fail a call that succeeded
+		return KERN_SUCCESS;
+	}
+
+	(void)mach_vm_deallocate(target, *address, size);
+
+	aligned = (base + mask) & ~mask;
+	end = aligned + size;
+	padded_end = base + padded;
+	if (aligned > base) {
+		(void)mach_vm_deallocate(target, base, aligned - base);
+	}
+	if (padded_end > end) {
+		(void)mach_vm_deallocate(target, end, padded_end - end);
+	}
+	*address = aligned;
+	return KERN_SUCCESS;
 }
