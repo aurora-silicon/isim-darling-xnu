@@ -165,8 +165,8 @@ extern kern_return_t __darling_x86sim_vm_map_copy(mach_port_name_t target, mach_
 static kern_return_t __darling_vm_map_enforce_align(mach_port_name_t, mach_vm_address_t *,
     mach_vm_size_t, mach_vm_offset_t, int, mem_entry_name_port_t, vm_prot_t, vm_prot_t, vm_inherit_t);
 
-kern_return_t
-mach_vm_map(
+static kern_return_t
+__darling_mach_vm_map(
 	mach_port_name_t target,
 	mach_vm_address_t *address,
 	mach_vm_size_t size,
@@ -202,6 +202,28 @@ mach_vm_map(
 		rv = __darling_vm_map_enforce_align(target, address, size, mask, flags, object,
 		    cur_protection, max_protection, inheritance);
 	}
+
+	return rv;
+}
+
+kern_return_t
+mach_vm_map(
+	mach_port_name_t target,
+	mach_vm_address_t *address,
+	mach_vm_size_t size,
+	mach_vm_offset_t mask,
+	int flags,
+	mem_entry_name_port_t object,
+	memory_object_offset_t offset,
+	boolean_t copy,
+	vm_prot_t cur_protection,
+	vm_prot_t max_protection,
+	vm_inherit_t inheritance)
+{
+	kern_return_t rv;
+
+	rv = __darling_mach_vm_map(target, address, size, mask, flags, object, offset, copy,
+	    cur_protection, max_protection, inheritance);
 
 	int userTagFlags = flags & VM_FLAGS_ALIAS_MASK;
 	if (__syscall_logger && rv == KERN_SUCCESS && (userTagFlags != VM_MAKE_TAG(VM_MEMORY_STACK))) {
@@ -309,14 +331,19 @@ vm_map(
 {
 	kern_return_t rv;
 
-	rv = _kernelrpc_vm_map(target, address, size, mask, flags, object,
-	    offset, copy, cur_protection, max_protection, inheritance);
-
-	if (rv == KERN_SUCCESS) {
+	// x86Sim: anonymous memory goes the way mach_vm_map sends it. darlingserver's MIG vm_map answered
+	// above the 47-bit limit and without the requested alignment; the client trap answers below it and
+	// aligned, and whatever path answers, the result is checked against the mask.
+	if (object == MEMORY_OBJECT_NULL) {
 		mach_vm_address_t mach_addr = (mach_vm_address_t)*address;
-		rv = __darling_vm_map_enforce_align(target, &mach_addr, size, mask, flags, object,
+		rv = __darling_mach_vm_map(target, &mach_addr, size, mask, flags, object, offset, copy,
 		    cur_protection, max_protection, inheritance);
-		*address = (vm_address_t)mach_addr;
+		if (rv == KERN_SUCCESS) {
+			*address = (vm_address_t)mach_addr;
+		}
+	} else {
+		rv = _kernelrpc_vm_map(target, address, size, mask, flags, object,
+		    offset, copy, cur_protection, max_protection, inheritance);
 	}
 
 	if (__syscall_logger && rv == KERN_SUCCESS) {
