@@ -339,13 +339,49 @@ static int closed(int file)
 	return failed;
 }
 
+/*
+ * The worker of a workloop comes back with a change that is refused, or asks for more events itself (kevent_id with room
+ * for some), while the last event of a deferred delete waits. That event says so; the refused change, which goes back to
+ * the worker as well, is no event and keeps the flags it had.
+ */
+static int worker(int asks)
+{
+	struct kevent_qos_s event = knote(0), got[4];
+
+	expect("add", change(EV_ADD | EV_ENABLE, 0), 0);
+	wl_post_event(QUEUE, &event);
+	expect("a worker's events", batch(), 1);
+	if (failed)
+		return 1;
+	wl_post_event(QUEUE, &event);
+	if (asks) {
+		expect("delete", change(EV_DELETE, EINPROGRESS), EINPROGRESS);
+		expect("events it gets", sys_kevent_id(QUEUE, NULL, 0, got, 4, NULL, NULL, KEVENT_FLAG_WORKLOOP), 1);
+		expect("the event's flags", got[0].flags, SOURCE | EV_ONESHOT);
+		return failed;
+	}
+	struct wq_kevent_data* mine = asked;
+	asked = NULL;
+	mine->events[0] = knote(EV_DELETE);
+	mine->nevents = 1;
+	answer = EINPROGRESS;
+	mine->returned(mine);
+	expect("the answer and the event", batch(), 2);
+	if (failed)
+		return 1;
+	expect("the answer", asked->events[0].data, EINPROGRESS);
+	expect("the answer's flags", asked->events[0].flags, SOURCE | EV_DELETE | EV_ERROR);
+	expect("the event's flags", asked->events[1].flags, SOURCE | EV_ONESHOT);
+	return failed;
+}
+
 int main(int argc, char** argv)
 {
 	const int deletion = atoi(argv[1]);
 	struct kevent_qos_s event = knote(0);
 
 	if (argc > 2) {
-		static const struct { const char* name; int (*run)(int); } parts[] = { { "outside", outside }, { "refused", refused }, { "many", many }, { "closed", closed } };
+		static const struct { const char* name; int (*run)(int); } parts[] = { { "outside", outside }, { "refused", refused }, { "many", many }, { "closed", closed }, { "worker", worker } };
 		for (unsigned i = 0; i < sizeof(parts) / sizeof(parts[0]); i++)
 			if (!strcmp(argv[2], parts[i].name))
 				return parts[i].run(deletion);
@@ -424,6 +460,12 @@ class DeferredDelete(unittest.TestCase):
 
     def test_closed_files_and_children(self):
         self.check(5, 'closed')
+
+    def test_the_last_event_beside_a_refused_change(self):
+        self.check(0, 'worker')
+
+    def test_the_last_event_of_a_worker_that_asks(self):
+        self.check(1, 'worker')
 
 
 if __name__ == '__main__':
