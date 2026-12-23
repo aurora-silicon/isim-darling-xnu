@@ -181,11 +181,10 @@ static int outside(int deletion)
 	ch = knote(EV_DELETE);
 	answer = deletion;
 	wq_apply_changes(&ch, 1, &receipt, 0);
-	/* any other error leaves the knote as it was */
-	const int wanted = deletion == 0 || deletion == ENOENT ? 0 : 1;
+	const int wanted = deletion == EINPROGRESS;
 	expect("events of a batch after the deletion", batch(), wanted);
 	if (wanted && !failed)
-		expect("its flags", asked->events[0].flags, SOURCE | (deletion == EINPROGRESS ? EV_ONESHOT : 0));
+		expect("its flags", asked->events[0].flags, SOURCE | EV_ONESHOT);
 	return failed;
 }
 
@@ -290,7 +289,7 @@ class DeferredDelete(unittest.TestCase):
                 self.check(answer)
 
     def test_event_outside_of_a_workloop(self):
-        for answer in (115, 0, 2, 9):
+        for answer in (115, 0, 2, 9, 12):
             with self.subTest(answer=answer):
                 self.check(answer, 'outside')
 

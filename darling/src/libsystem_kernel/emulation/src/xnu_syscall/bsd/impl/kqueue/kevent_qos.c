@@ -412,11 +412,11 @@ static int wq_apply_changes(const struct kevent_qos_s* changelist, int nchanges,
 			wq_qos_forget(&changelist[i]);
 		if (!(changelist[i].flags & EV_DELETE) || nr < 0)
 			continue;
-		// x86Sim: a knote stays live until its delete succeeds (or it is not there at all): a
-		// deferred delete (EINPROGRESS) still has its in-flight event to deliver
+		// x86Sim: a deferred delete (EINPROGRESS) still has its in-flight event to deliver. After every other answer,
+		// an error or not, libdispatch frees the source: nothing may come for it, and nobody asks again.
 		if (error == EINPROGRESS)
 			wq_delete_deferred(&changelist[i]);
-		else if (error == 0 || error == ENOENT)
+		else
 			wq_qos_forget(&changelist[i]);
 	}
 	// callers without receipts get no results, as before
