@@ -1,11 +1,14 @@
 #include <darling/emulation/xnu_syscall/bsd/helper/network/duct.h>
 
+#include <sys/errno.h>
 #include <sys/socket.h>
 
 #include <darling/emulation/conversion/network/duct.h>
 #include <darling/emulation/conversion/network/getsockopt.h>
+#include <darling/emulation/conversion/stat/common.h>
 #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
 #include <darling/emulation/common/base.h>
+#include <darling/emulation/conversion/duct_errno.h>
 #include <darling/emulation/conversion/errno.h>
 #include <darling/emulation/linux_premigration/vchroot_expand.h>
 #include <darling/emulation/common/bsdthread/per_thread_wd.h>
@@ -82,26 +85,69 @@ int sockaddr_fixup_from_bsd(struct sockaddr_fixup* out, const void* bsd_sockaddr
  * prefix in front of it (launchd_sim's SecureSocketWithKey sockets: /private/var/tmp/com.apple.launchd.<rand>/
  * com.apple.testmanagerd.unix-domain.socket). It was cut to fit, so bind() made a socket at another path, launchd_sim's
  * next step on the real path failed ("error = 1", never listened) and every connect() to it was refused. Such a path
- * goes through a short alias of its directory instead: /tmp/.x86sim-afu/<hash of the directory>, a symlink to it,
- * made once (the kernel resolves the alias to the same socket; the hash is of the whole host path, so phones and users
- * have their own). The alias is a path that stays valid, so the
+ * goes through a short alias of its directory instead: /tmp/.x86sim-afu-<n>/<hash of the directory>, a symlink to it,
+ * made once (the kernel resolves the alias to the same socket; the hash is of the whole host path, so each phone has
+ * its own). The alias is a path that stays valid, so the
  * address the kernel keeps for the socket (getsockname, accept, getpeername, recvfrom) means the same socket: the
  * way back, sockaddr_fixup_from_linux(), turns it into the program's own path again. (An O_PATH descriptor's
  * /proc/self/fd/<n>/<name> did the same for bind and connect, but the kept address then named a closed descriptor.)
- * *dirfd: always -1 (kept for the callers). */
-#define AFU_BASE "/tmp/.x86sim-afu"
-static int afu_base(char* out, int size) {
-	return __simple_snprintf(out, size, "%s", AFU_BASE);
+ * *dirfd: always -1 (kept for the callers).
+ *
+ * Whoever can change an alias decides where the socket leads, so each user has a folder of them that nobody else can
+ * enter: the first <n> whose folder is this user's. It can't be named after the user: in a user namespace of its own the
+ * container runs as uid 0, whoever started it. Another user's folder, or a link, of that name is passed over. In /tmp,
+ * which is sticky, only its owner can move a folder or put another in its place, so what afu_own() saw holds for the
+ * calls after it. The kernel doesn't do this for us: fs.protected_symlinks looks at the last part of a path only, and
+ * the alias is never that. (/tmp/.x86sim-afu was one folder for all users; the launcher and build.sh, which remove a
+ * stopped phone's aliases, still clear it. They know these names and AFU_FOLDERS too.) */
+#define AFU_BASE "/tmp/.x86sim-afu-"
+#define AFU_FOLDERS 16
+#ifdef __NR_newfstatat
+#	define AFU_STATAT __NR_newfstatat
+#else
+#	define AFU_STATAT __NR_fstatat64
+#endif
+#ifdef __NR_geteuid32
+#	define AFU_GETEUID __NR_geteuid32   // (i386's __NR_geteuid has 16 bits)
+#else
+#	define AFU_GETEUID __NR_geteuid
+#endif
+// 1: a folder of this user's, and closed to all others; 0: there is nothing of that name; -1: something else
+static int afu_own(const char* folder) {
+	struct linux_stat st;
+	int ret = LINUX_SYSCALL(AFU_STATAT, LINUX_AT_FDCWD, folder, &st, LINUX_AT_SYMLINK_NOFOLLOW);
+	if (ret < 0)
+		return ret == -LINUX_ENOENT ? 0 : -1;
+	if ((st.st_mode & 0170000) != 0040000 || st.st_uid != (unsigned int) LINUX_SYSCALL0(AFU_GETEUID))
+		return -1;
+	// (new, under a umask that took the user's own bits, or opened up by hand)
+	if ((st.st_mode & 07777) != 0700 && LINUX_SYSCALL(__NR_fchmodat, LINUX_AT_FDCWD, folder, 0700) < 0)
+		return -1;
+	return 1;
 }
-// the alias of a host directory: <base>/<16 hex digits of its FNV-1a hash>, made (a symlink) if missing; 0 or -1
+// this user's folder of aliases, made if missing; 0 or -1
+static int afu_folder(char* out, int size) {
+	for (int i = 0; i < AFU_FOLDERS; i++) {
+		int own;
+		__simple_snprintf(out, size, AFU_BASE "%d", i);
+		own = afu_own(out);
+		if (own == 0) {
+			LINUX_SYSCALL(__NR_mkdirat, LINUX_AT_FDCWD, out, 0700);
+			own = afu_own(out);   // (asked again: somebody else may have been faster)
+		}
+		if (own == 1)
+			return 0;
+	}
+	return -1;
+}
+// the alias of a host directory: <folder>/<16 hex digits of its FNV-1a hash>, made (a symlink) if missing; 0 or -1
 static int afu_alias(const char* dir, char* out, int size) {
 	unsigned long long h = 1469598103934665603ULL;
 	char base[64], link[1024];
 	for (const char* c = dir; *c; c++)
 		h = (h ^ (unsigned char) *c) * 1099511628211ULL;
-	afu_base(base, sizeof(base));
-	if (LINUX_SYSCALL(__NR_mkdirat, LINUX_AT_FDCWD, base, 01777) == 0)
-		LINUX_SYSCALL(__NR_fchmodat, LINUX_AT_FDCWD, base, 01777);   // (as /tmp: every user's aliases, each its own)
+	if (afu_folder(base, sizeof(base)) < 0)
+		return -1;
 	// (__simple_snprintf has no %llx nor field widths: two halves)
 	__simple_snprintf(out, size, "%s/%x-%x", base, (unsigned) (h >> 32), (unsigned) h);
 	int n = LINUX_SYSCALL(__NR_readlinkat, LINUX_AT_FDCWD, out, link, sizeof(link) - 1);
@@ -121,10 +167,18 @@ static int afu_alias(const char* dir, char* out, int size) {
 // an alias path back to the directory's own (in place): 1 if it was one
 static int afu_resolve(char* path, int size) {
 	char base[64], alias[128], link[1024];
-	int bl = afu_base(base, sizeof(base));
-	if (strncmp(path, base, bl) != 0 || path[bl] != '/')
+	const char* end = path + sizeof(AFU_BASE) - 1;
+	if (strncmp(path, AFU_BASE, sizeof(AFU_BASE) - 1) != 0)
 		return 0;
-	const char* name = path + bl + 1;
+	while (*end && *end != '/')
+		end++;
+	if (*end != '/' || end - path >= (int) sizeof(base))
+		return 0;
+	memcpy(base, path, end - path);
+	base[end - path] = '\0';
+	if (afu_own(base) != 1)   // (the address is the other side's word)
+		return 0;
+	const char* name = end + 1;
 	while (*name && *name != '/')
 		name++;
 	if (*name != '/' || name - path >= (int) sizeof(alias))
@@ -181,6 +235,7 @@ int sockaddr_fixup_from_bsd_fd(struct sockaddr_fixup* out, const void* bsd_socka
 					__simple_snprintf(out->sun_path, sizeof(out->sun_path), "%s/%s", alias, slash + 1);
 					return (int) (offsetof(struct sockaddr_fixup, sun_path) + strlen(out->sun_path) + 1);
 				}
+				return -ENAMETOOLONG;   // (cut to fit, it would be another socket's path)
 			}
 		}
 		strncpy(out->sun_path, vc.path, sizeof(out->sun_path) - 1);

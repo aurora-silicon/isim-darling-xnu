@@ -8,12 +8,13 @@
 #
 # With a git revision (e.g. HEAD), that revision's emulation sources are tested instead of the working tree's: run
 # both to see a fix fail before and pass after. Builds go to $XNU_HOST_TEST_DIR (default ${TMPDIR:-/tmp}/xnu-host-
-# tests). Needs clang and Darling's SDK headers (external/darling/Developer/...), not a Darling build.
+# tests). Needs clang and Darling's SDK headers (external/darling/Developer/...), not a Darling build. In a worktree
+# that lies outside external/darling, DARLING_SRC names that tree.
 
 set -u
 here=$(cd "$(dirname "$0")" && pwd)
 xnu=$(cd "$here/../../.." && pwd)
-darling=$(cd "$xnu/../../.." && pwd)
+darling=${DARLING_SRC:-$(cd "$xnu/../../.." && pwd)}
 CC=${CC:-clang}
 
 rev=
@@ -21,7 +22,7 @@ if [ $# -gt 0 ] && git -C "$xnu" rev-parse -q --verify "$1^{commit}" >/dev/null 
 	rev=$1
 	shift
 fi
-tests=${*:-proc-stat rlimit symlinkat waitid iflist2}
+tests=${*:-proc-stat rlimit symlinkat waitid iflist2 unix-long-path}
 
 out=${XNU_HOST_TEST_DIR:-${TMPDIR:-/tmp}/xnu-host-tests}/${rev:-worktree}
 rm -rf "$out"
@@ -95,6 +96,13 @@ build_iflist2() {
 	darling_cc "$out/rtnetlink.o" "$src/xnu_syscall/bsd/helper/network/rtnetlink.c" &&
 	$CC -o "$out/iflist2" "$out/iflist2.o" "$out/sysctl_net.o" "$out/ifinfo.o" "$out/rtnetlink.o" "$out/errno.o" \
 		"$out/shim.o"
+}
+
+build_unix_long_path() {
+	darling_cc "$out/unix-long-path.o" "$here/unix-long-path.c" &&
+	darling_cc "$out/duct.o" "$src/xnu_syscall/bsd/helper/network/duct.c" &&
+	darling_cc "$out/duct-values.o" "$src/conversion/network/duct.c" &&
+	$CC -o "$out/unix-long-path" "$out/unix-long-path.o" "$out/duct.o" "$out/duct-values.o" "$out/errno.o" "$out/shim.o"
 }
 
 $CC -g -O1 -c "$here/shim.c" -o "$out/shim.o" || exit 2
