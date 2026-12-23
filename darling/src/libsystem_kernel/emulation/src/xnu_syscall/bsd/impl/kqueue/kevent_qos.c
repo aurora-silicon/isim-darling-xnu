@@ -532,6 +532,43 @@ static uint32_t wq_qos_lookup(struct kevent_qos_s* ev, uint64_t* workloop)
 	return qos;
 }
 
+/*
+ * x86Sim: the event that a port has vanished (EV_VANISHED) can wait for a worker here when its source is deleted. The
+ * kqueue has handed it over by then and defers the delete. In XNU nobody has the event yet, and it goes with the knote.
+ * Delivered, it ends the program: libdispatch takes it for a port that was destroyed under a Mach channel in use. So it
+ * is taken back, and the delete is finished. It carries nothing that could get lost. Once a worker has it, the delete
+ * stays deferred, as in XNU. (So it does in the short time in which the manager thread has the event and has not queued
+ * it yet.)
+ */
+static bool wq_take_vanished(const struct kevent_qos_s* ch);
+
+static void wq_end_vanished(const struct kevent64_s* deletion, struct kevent64_s* receipt)
+{
+	struct kevent64_s ch = *deletion, result;
+	struct timespec zero = {};
+
+	ch.flags |= EV_ENABLE;
+	sys_kevent64(default_kq, &ch, 1, &result, 1, 0, &zero);
+	receipt->data = 0;
+}
+
+// Takes the event out of those that wait for a worker. How many are left
+static int wq_drop_vanished(struct kevent_qos_s* events, int n, const struct kevent_qos_s* ch)
+{
+	int i;
+
+	for (i = 0; i < n; i++)
+	{
+		// (a change that failed has the flags it was made with, and EV_ERROR)
+		if ((events[i].flags & (EV_VANISHED | EV_ERROR)) != EV_VANISHED || events[i].ident != ch->ident
+				|| events[i].filter != ch->filter || events[i].udata != ch->udata)
+			continue;
+		memmove(&events[i], &events[i + 1], (n - i - 1) * sizeof(struct kevent_qos_s));
+		return n - 1;
+	}
+	return n;
+}
+
 // Apply a changelist to the workq kqueue; with `receipts`, errors come back in it
 static int wq_apply_changes(const struct kevent_qos_s* changelist, int nchanges, struct kevent64_s* receipts, uint64_t workloop)
 {
@@ -577,10 +614,14 @@ static int wq_apply_changes(const struct kevent_qos_s* changelist, int nchanges,
 			continue;
 		// x86Sim: a deferred delete (EINPROGRESS) still has its in-flight event to deliver. After every other answer,
 		// an error or not, libdispatch frees the source: nothing may come for it, and nobody asks again.
-		if (error == EINPROGRESS)
+		if (error == EINPROGRESS && !wq_take_vanished(&changelist[i]))
 			wq_delete_deferred(&changelist[i]);
 		else
+		{
+			if (error == EINPROGRESS)
+				wq_end_vanished(&ch64[i], &rc[i]);
 			wq_qos_forget(&changelist[i]);
+		}
 	}
 	// callers without receipts get no results, as before
 	return receipts == NULL && nr > 0 ? 0 : nr;
@@ -601,6 +642,7 @@ struct wq_batch_slot
 	struct wq_kevent_data data;
 	struct kevent_qos_s events[WQ_KEVENT_RETURN_MAX];
 	bool used;
+	bool waits; // no worker has the events yet
 };
 static struct wq_batch_slot wq_batch_slots[WQ_BATCH_SLOTS];
 static libsimple_lock_t wq_batch_lock = LIBSIMPLE_LOCK_INITIALIZER;
@@ -630,18 +672,18 @@ static bool wq_batch_starting(struct wq_kevent_data* data)
 	struct wq_batch_slot* slot = (struct wq_batch_slot*) ((char*) data - offsetof(struct wq_batch_slot, data));
 	int i, m = 0;
 
+	libsimple_lock_lock(&wq_batch_lock);
 	for (i = 0; i < data->nevents; i++)
 		if (wq_knote_live(&slot->events[i]))
 			slot->events[m++] = slot->events[i];
 	wq_mark_last(slot->events, m);
 	data->nevents = m;
-	if (m > 0)
-		return true;
-	libsimple_lock_lock(&wq_batch_lock);
-	slot->used = false;
+	slot->waits = false;
+	slot->used = m > 0;
 	libsimple_lock_unlock(&wq_batch_lock);
-	sem_up(&wq_batch_free_sem);
-	return false;
+	if (m == 0)
+		sem_up(&wq_batch_free_sem);
+	return m > 0;
 }
 
 // Hand one batch to a workqueue thread; its changes are applied when it returns
@@ -661,24 +703,13 @@ static void wq_deliver(struct kevent_qos_s* events, int n, int priority)
 		if (!wq_batch_slots[i].used)
 		{
 			slot = &wq_batch_slots[i];
-			slot->used = true;
 			break;
 		}
 	}
-	libsimple_lock_unlock(&wq_batch_lock);
-
 	for (i = 0; i < n; i++)
 		if (wq_knote_live(&events[i])) // x86Sim: deleted meanwhile (see wq_knote_live_locked)
 			slot->events[m++] = events[i];
-	if (m == 0)
-	{
-		libsimple_lock_lock(&wq_batch_lock);
-		slot->used = false;
-		libsimple_lock_unlock(&wq_batch_lock);
-		sem_up(&wq_batch_free_sem);
-		return;
-	}
-
+	slot->used = slot->waits = m > 0;
 	slot->data = (struct wq_kevent_data) {
 		.events = slot->events,
 		.nevents = m,
@@ -687,6 +718,12 @@ static void wq_deliver(struct kevent_qos_s* events, int n, int priority)
 		.starting = wq_batch_starting,
 		.returned = wq_batch_returned,
 	};
+	libsimple_lock_unlock(&wq_batch_lock);
+	if (m == 0)
+	{
+		sem_up(&wq_batch_free_sem);
+		return;
+	}
 	sys_workq_kernreturn(WQOPS_QUEUE_REQTHREAD_FOR_KEVENT, &slot->data, 1, priority);
 }
 
@@ -1148,6 +1185,45 @@ static void wl_purge_locked(struct workloop* wl, const struct kevent_qos_s* ch)
 		wl->pending[n++] = wl->pending[i];
 	}
 	wl->npending = n;
+}
+
+// Whether the event that the port has vanished still waited for a worker. Then it is gone now (see wq_end_vanished)
+static bool wq_take_vanished(const struct kevent_qos_s* ch)
+{
+	struct kevent_qos_s ev = *ch;
+	uint64_t id;
+	bool taken = false;
+	int i, n;
+
+	if (ch->filter != EVFILT_MACHPORT)
+		return false;
+	wq_qos_lookup(&ev, &id);
+	if (id != 0)
+	{
+		libsimple_lock_lock(&wl_lock);
+		for (i = 0; i < wl_table_end && !taken; i++)
+		{
+			if (!wl_table[i].used || wl_table[i].id != id)
+				continue;
+			n = wq_drop_vanished(wl_table[i].pending, wl_table[i].npending, &ev);
+			taken = n != wl_table[i].npending;
+			wl_table[i].npending = n;
+		}
+		libsimple_lock_unlock(&wl_lock);
+		return taken;
+	}
+	libsimple_lock_lock(&wq_batch_lock);
+	for (i = 0; i < WQ_BATCH_SLOTS && !taken; i++)
+	{
+		struct wq_batch_slot* slot = &wq_batch_slots[i];
+		if (!slot->used || !slot->waits)
+			continue;
+		n = wq_drop_vanished(slot->events, slot->data.nevents, &ev);
+		taken = n != slot->data.nevents;
+		slot->data.nevents = n;
+	}
+	libsimple_lock_unlock(&wq_batch_lock);
+	return taken;
 }
 
 // A table is full: time for an entry to become free. libdispatch does the same when the kernel has no memory (it sleeps

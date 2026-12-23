@@ -42,6 +42,7 @@ def emulation():
             'sem_down(&me.sem, 15)', 'sem_down(&me.sem, idle_seconds)'),
         *(l for l in kevent.splitlines() if l.startswith('#define WQ_KEVENT_')),
         part(kevent, 'void kevent_64_to_qos(const struct kevent64_s* ev64, struct kevent_qos_s *ev)\n', '#ifndef VARIANT_DYLD'),
+        part(kevent, '// Takes the event out of those that wait', '// Apply a changelist to the workq kqueue'),
         part(kevent, 'struct wq_batch_slot\n', 'extern void sigexc_setup2(void);'),
         part(kevent, '#define WL_EVENTS ', 'static int wl_log_fd'),
         part(kevent, 'static struct workloop* wl_get_locked(', '#else\nlong sys_kevent_id('),
@@ -72,6 +73,7 @@ HARNESS = r'''
 #define EV_DISABLE 0x0008
 #define EV_ONESHOT 0x0010
 #define EV_RECEIPT 0x0040
+#define EV_VANISHED 0x0200
 #define EV_ERROR 0x4000
 #define NOTE_WL_THREAD_REQUEST 0x00000001
 #define NOTE_WL_SYNC_WAIT 0x00000004
@@ -87,6 +89,7 @@ HARNESS = r'''
 #define EV_UDATA_SPECIFIC 0x0100
 #define EVFILT_READ (-1)
 #define EVFILT_TIMER (-7)
+#define EVFILT_MACHPORT (-8)
 #define EVFILT_WORKLOOP (-17)
 #define KEVENT_FLAG_PARKING 0x10
 #define KEVENT_FLAG_ERROR_EVENTS 0x20
@@ -141,6 +144,7 @@ static void __simple_printf(const char* format, ...)
 /* The sources of events, by ident. One that is deleted is freed in libdispatch: no worker may get its event any more */
 #define SOURCES 64
 static bool deleted[SOURCES];
+static void wq_mark_last(struct kevent_qos_s* events, int n) {}
 static bool wq_knote_live(const struct kevent_qos_s* event)
 {
 	return event->ident < SOURCES && !__atomic_load_n(&deleted[event->ident], __ATOMIC_ACQUIRE);
