@@ -77,10 +77,11 @@ extern void wq_dbg_line(const char* what, long a, long b, long c); // x86Sim deb
 
 #define WORKQ_EXIT_THREAD_NKEVENT (-1)
 
+// x86Sim: free slots. Nothing sleeps on any of these four: a request that gets no slot is kept (wq_drain).
 static int workq_sem = WQ_MAX_THREADS; // max 512 threads in use
 // x86Sim: constrained (not overcommit / kevent / workloop / event manager) threads in use, see wq_spawn
 static int workq_constrained_sem = WQ_MAX_CONSTRAINED;
-// x86Sim: what may still be lent. Nothing sleeps on these two.
+// x86Sim: what may still be lent
 static int workq_lend_sem = WQ_MAX_LENT;
 static int workq_lend_constrained_sem = WQ_MAX_LENT;
 static os_unfair_lock workq_parked_lock = OS_UNFAIR_LOCK_INIT;
@@ -237,7 +238,7 @@ static int sem_trydown(int* sem)
 }
 
 static void wq_start_one(int flags, struct wq_kevent_data* wq_event);
-static void wq_cpend_drain(void);
+static void wq_drain(void);
 
 // x86Sim: a workqueue thread blocking in a workloop sync wait (dispatch_sync on a queue another thread owns) stops
 // counting against the limits until it is woken. Each such waiter held a slot:
@@ -257,13 +258,13 @@ int wq_sync_wait_begin(void)
 		return 0;
 	const uintptr_t run_flags = (uintptr_t) _pthread_getspecific_direct(__PTK_DARLING_WQ_FLAGS);
 	int lent = WQ_LENT_THREAD;
-	sem_up(&workq_sem);
+	__atomic_add_fetch(&workq_sem, 1, __ATOMIC_ACQ_REL);
 	if (wq_flags_constrained(run_flags) && sem_trydown(&workq_lend_constrained_sem))
 	{
 		lent |= WQ_LENT_CONSTRAINED;
-		sem_up(&workq_constrained_sem);
-		wq_cpend_drain(); // constrained requests queued while the pool was full start now
+		__atomic_add_fetch(&workq_constrained_sem, 1, __ATOMIC_ACQ_REL);
 	}
+	wq_drain(); // requests kept while the slots were taken start now
 	return lent;
 }
 
@@ -282,32 +283,70 @@ void wq_sync_wait_end(int lent)
 	}
 }
 
-// x86Sim (Speed 17): a constrained request made while the constrained pool is full is queued here, as XNU queues it,
-// instead of blocking the requester in sem_down. A requester blocked there could be a worker the pool was waiting for:
-// geod again sat with 24 workers in futex waits and Maps' main thread black for good (Speed 17 run fb). First only for
-// translated processes, whose pool is the smaller one; with 64 busy workers any dispatch_async to a global queue, also
-// one of the main thread, was held in the same way. A worker whose run ends, and every new request, start queued ones while a constrained slot is free.
-static libsimple_lock_t wq_cpend_lock = LIBSIMPLE_LOCK_INITIALIZER;
-static int wq_cpend_flags[WQ_MAX_CONSTRAINED * 4];
-static int wq_cpend_n = 0;
+// x86Sim: what waits for a thread. A request that finds no free slot is kept here, as XNU keeps it, and whoever gives a
+// slot back starts it. The thread that asks is never held. It was, in sem_down, and it could be the one all the others
+// waited for: geod sat with 24 workers in futex waits and Maps' main thread black for good (Speed 17 run fb), any
+// dispatch_async of the main thread waited while the workers were busy, and a queue whose waiters hold every slot
+// never got the thread for its next block, because the waiter that handed it over waited for that slot itself.
+static libsimple_lock_t wq_request_lock = LIBSIMPLE_LOCK_INITIALIZER;
+static struct wq_kevent_data* wq_batch_first; // batches of events, in their order
+static struct wq_kevent_data** wq_batch_last = &wq_batch_first;
+// Requests without events, counted by their flags. These are extract_wq_flags': a QoS (3 bits), overcommit, cooperative;
+// or the event manager's.
+#define WQ_KINDS	40
+static struct { int flags, count; } wq_wanted[WQ_KINDS];
 
-static void wq_cpend_drain(void)
+// Called with wq_request_lock held: takes the next request and the slots it needs, or returns false
+static bool wq_request_take_locked(int* flags, struct wq_kevent_data** wq_event)
+{
+	int i, best = -1;
+
+	if (!sem_trydown(&workq_sem))
+		return false;
+
+	if ((*wq_event = wq_batch_first) != NULL)
+	{
+		if ((wq_batch_first = (*wq_event)->next) == NULL)
+			wq_batch_last = &wq_batch_first;
+		*flags = (*wq_event)->flags;
+		return true;
+	}
+
+	// first what needs no constrained slot, then the higher QoS
+	for (i = 0; i < WQ_KINDS; i++)
+	{
+		if (wq_wanted[i].count == 0)
+			continue;
+		if (best == -1 || (wq_flags_constrained(wq_wanted[i].flags) != wq_flags_constrained(wq_wanted[best].flags)
+				? !wq_flags_constrained(wq_wanted[i].flags)
+				: (wq_wanted[i].flags & WQ_FLAG_THREAD_PRIO_MASK) > (wq_wanted[best].flags & WQ_FLAG_THREAD_PRIO_MASK)))
+			best = i;
+	}
+	if (best == -1 || (wq_flags_constrained(wq_wanted[best].flags) && !sem_trydown(&workq_constrained_sem)))
+	{
+		__atomic_add_fetch(&workq_sem, 1, __ATOMIC_ACQ_REL);
+		return false;
+	}
+	*flags = wq_wanted[best].flags;
+	wq_wanted[best].count--;
+	return true;
+}
+
+// To be called after a request is kept and after a slot is given back
+static void wq_drain(void)
 {
 	for (;;)
 	{
-		int f;
-		libsimple_lock_lock(&wq_cpend_lock);
-		if (wq_cpend_n == 0 || !sem_trydown(&workq_constrained_sem))
-		{
-			libsimple_lock_unlock(&wq_cpend_lock);
+		struct wq_kevent_data* wq_event;
+		int flags;
+		bool start;
+
+		libsimple_lock_lock(&wq_request_lock);
+		start = wq_request_take_locked(&flags, &wq_event);
+		libsimple_lock_unlock(&wq_request_lock);
+		if (!start)
 			return;
-		}
-		f = wq_cpend_flags[0];
-		for (int k = 1; k < wq_cpend_n; k++)
-			wq_cpend_flags[k - 1] = wq_cpend_flags[k];
-		wq_cpend_n--;
-		libsimple_lock_unlock(&wq_cpend_lock);
-		wq_start_one(f, NULL);
+		wq_start_one(flags, wq_event);
 	}
 }
 
@@ -321,39 +360,35 @@ static void wq_spawn(int flags, struct wq_kevent_data* wq_event, int affinity)
 	// launchd_sim to 66 threads and the boot past its memory budget.
 	// Speed 15: the cap covers constrained requests only, as XNU's constrained pool does. Overcommit, kevent,
 	// workloop and event manager requests (XPC replies, dispatch_sync wakeups, serial queues) keep the 64 thread
-	// limit. With them under the cap too, the requester (here blocking in sem_down, where XNU queues the request)
-	// deadlocked once 24 workers sat in synchronous XPC waits whose replies needed one more thread: geod at Maps'
-	// first open (its main thread waits in GEOConfigGetDictionary), black for ~60 s.
+	// limit. With them under the cap too, the requester deadlocked once 24 workers sat in synchronous XPC waits whose
+	// replies needed one more thread: geod at Maps' first open (its main thread waits in GEOConfigGetDictionary),
+	// black for ~60 s.
 	wq_cap_init();
-	const bool constrained = wq_flags_constrained(flags);
 
-	for (i = 0; i < affinity; i++)
+	libsimple_lock_lock(&wq_request_lock);
+	if (wq_event != NULL)
 	{
-		// Increase the amount of running threads
-		if (constrained && wq_event == NULL)
-		{
-			libsimple_lock_lock(&wq_cpend_lock);
-			if (wq_cpend_n < (int) (sizeof(wq_cpend_flags) / sizeof(wq_cpend_flags[0])))
-			{
-				wq_cpend_flags[wq_cpend_n++] = flags;
-				libsimple_lock_unlock(&wq_cpend_lock);
-				wq_cpend_drain();
-				continue;
-			}
-			libsimple_lock_unlock(&wq_cpend_lock);
-		}
-		if (constrained)
-			sem_down(&workq_constrained_sem, -1);
-		wq_start_one(flags, wq_event);
+		wq_event->flags = flags;
+		wq_event->next = NULL;
+		*wq_batch_last = wq_event;
+		wq_batch_last = &wq_event->next;
 	}
+	else
+	{
+		for (i = 0; i < WQ_KINDS - 1 && wq_wanted[i].flags != flags && wq_wanted[i].flags != 0; i++);
+		wq_wanted[i].flags = flags;
+		wq_wanted[i].count += affinity;
+	}
+	libsimple_lock_unlock(&wq_request_lock);
+	wq_drain();
 }
 
+// The caller has taken the slots
 static void wq_start_one(int flags, struct wq_kevent_data* wq_event)
 {
 	{
 		if (flags & WQ_FLAG_THREAD_EVENT_MANAGER)
 			wq_dbg_line("mgr-start", (long) wq_event, flags, workq_sem);
-		sem_down(&workq_sem, -1);
 
 		os_unfair_lock_lock(&workq_parked_lock);
 
@@ -529,13 +564,12 @@ long sys_workq_kernreturn(int options, void* item, int affinity, int prio)
 			TAILQ_INSERT_HEAD(&workq_parked_head, &me, entries);
 
 			// Decrease the amount of running threads
-			sem_up(&workq_sem);
+			__atomic_add_fetch(&workq_sem, 1, __ATOMIC_ACQ_REL);
 			if (wq_flags_constrained(run_flags))
-				sem_up(&workq_constrained_sem);
+				__atomic_add_fetch(&workq_constrained_sem, 1, __ATOMIC_ACQ_REL);
 
 			os_unfair_lock_unlock(&workq_parked_lock);
-			if (wq_flags_constrained(run_flags))
-				wq_cpend_drain();
+			wq_drain();
 
 			// Wait until someone calls WQOPS_QUEUE_REQTHREADS
 			// and wakes us up

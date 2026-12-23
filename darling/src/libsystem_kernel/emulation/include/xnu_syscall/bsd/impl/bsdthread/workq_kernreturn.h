@@ -26,6 +26,9 @@ struct wq_kevent_data
 	int capacity;
 	// x86Sim: if set, called on the returning thread instead of sem_up(&sem)
 	void (*returned)(struct wq_kevent_data* data);
+	// x86Sim: while it waits for a thread (workq_kernreturn.c)
+	struct wq_kevent_data* next;
+	int flags;
 };
 
 struct timespec;

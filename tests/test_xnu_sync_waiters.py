@@ -599,6 +599,7 @@ int main(int argc, char** argv)
 		return pairs(n);
 	if (!strcmp(what, "cancels"))
 		return cancels(n);
+	one_asks = argc > 5 && !strcmp(argv[5], "one");
 	if (!strcmp(what, "queues"))
 		return queues(n, atoi(argv[4]));
 	return pool(n, !strcmp(what, "serial") ? WQ_FLAG_THREAD_OVERCOMMIT : 0, atoi(argv[4]), argc > 5 ? argv[5] : "");
@@ -672,6 +673,12 @@ class SyncWaiterTests(unittest.TestCase):
         for n in (1, 257, 500, 600, 1000):
             with self.subTest(queues=n):
                 self.check('queues', n, 'native', 0)
+
+    def test_a_thread_is_not_held_when_no_worker_is_free(self):
+        # one thread asks for all of them, while 512 blocks run
+        for n in (513, 1000):
+            with self.subTest(queues=n):
+                self.check('queues', n, 'native', 0, 'one')
 
     def test_idle_workers_end_and_new_ones_start(self):
         self.check('queues', 100, 'native', 1)
