@@ -33,7 +33,5 @@ void wqueue_entry_point_wrapper(void* self, int thread_port, void* stackaddr,
 		void* item, int reuse, int nevents);
 void wqueue_entry_point_asm_jump_entry_stack(void* self, int thread_port, void* stackaddr,
 		void* item, int reuse, int nevents) __attribute__((noreturn));
-void wqueue_entry_point_asm_jump(void* self, int thread_port, void* stackaddr,
-		void* item, int reuse, int nevents);
 
 #endif // BSDTHREAD_REGISTER_H

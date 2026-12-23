@@ -33,7 +33,7 @@ extern bool darling_foreign_libsystem(void);
 extern void* darling_foreign_hook(const char* name);
 
 static long kevent_qos_workq_async(const struct kevent_qos_s* changelist, int nchanges,
-		struct kevent_qos_s* eventlist, int nevents, unsigned int flags);
+		struct kevent_qos_s* eventlist, int nevents, void* data_out, unsigned long* data_available, unsigned int flags);
 #endif
 
 // x86Sim: NOTE_WL_SYNC_IPC knotes (dispatch's sync IPC handoff) only lend the waiter's
@@ -81,7 +81,7 @@ long sys_kevent_qos(int	kq, const struct kevent_qos_s *changelist, int nchanges,
 
 #ifndef VARIANT_DYLD
 	if ((flags & KEVENT_FLAG_WORKQ) && darling_foreign_libsystem())
-		return kevent_qos_workq_async(changelist, nchanges, eventlist, nevents, flags);
+		return kevent_qos_workq_async(changelist, nchanges, eventlist, nevents, data_out, data_available, flags);
 #endif
 
 	if (changelist != NULL && nchanges > 0)
@@ -707,8 +707,22 @@ static void wq_batch_not_started(struct wq_kevent_data* data)
 	libsimple_lock_unlock(&wq_batch_lock);
 }
 
+// Events that a thread asked for: their messages go to the place it named, as in XNU, for the reason that a worker takes its
+// own (see wq_message_size). There is room for them. Without such a place they stay where they are.
+static void wq_give_messages(struct kevent_qos_s* events, int n, void* data_out, unsigned long* data_available, unsigned int flags)
+{
+	unsigned long size;
+
+	if (data_out == NULL || data_available == NULL)
+		return;
+	wq_messages_fit(events, n, *data_available, &size);
+	*data_available -= size;
+	// from the end on, or from the start on
+	wq_take_messages(events, n, (char*) data_out + ((flags & KEVENT_FLAG_STACK_DATA) ? *data_available : 0));
+}
+
 // Hand one batch to a workqueue thread; its changes are applied when it returns
-static void wq_deliver(struct kevent_qos_s* events, int n, int priority)
+static void wq_deliver_batch(const struct kevent_qos_s* events, int n, int priority)
 {
 	struct wq_batch_slot* slot = NULL;
 	int i, m = 0;
@@ -747,6 +761,20 @@ static void wq_deliver(struct kevent_qos_s* events, int n, int priority)
 		return;
 	}
 	sys_workq_kernreturn(WQOPS_QUEUE_REQTHREAD_FOR_KEVENT, &slot->data, 1, priority);
+}
+
+// As many batches as it takes for each worker to have room for its messages
+static void wq_deliver(const struct kevent_qos_s* events, int n, int priority)
+{
+	unsigned long size;
+
+	while (n > 0)
+	{
+		const int fit = wq_messages_fit(events, n, WQ_MESSAGES_MAX, &size);
+		wq_deliver_batch(events, fit, priority);
+		events += fit;
+		n -= fit;
+	}
 }
 
 // x86Sim: no thread could be created for a request (wq_drain). A timer in the workq kqueue brings the manager thread to
@@ -905,7 +933,7 @@ static void wq_start_manager(void* context)
 }
 
 static long kevent_qos_workq_async(const struct kevent_qos_s* changelist, int nchanges,
-		struct kevent_qos_s* eventlist, int nevents, unsigned int flags)
+		struct kevent_qos_s* eventlist, int nevents, void* data_out, unsigned long* data_available, unsigned int flags)
 {
 	struct timespec zero = {};
 	int i, nout = 0;
@@ -936,10 +964,16 @@ static long kevent_qos_workq_async(const struct kevent_qos_s* changelist, int nc
 	if (flags & (KEVENT_FLAG_ERROR_EVENTS | KEVENT_FLAG_PARKING))
 		return nout;
 
-	if (eventlist != NULL && nevents > nout)
+	nevents -= nout;
+	// a message can't go back to its port: no more events than there is room for with the longest ones. The rest is for the
+	// manager thread
+	if (data_out != NULL && data_available != NULL && nevents > *data_available / WQ_MESSAGE_MAX)
+		nevents = *data_available / WQ_MESSAGE_MAX;
+	if (eventlist != NULL && nevents > 0)
 	{
-		struct kevent64_s* ev64 = __builtin_alloca((nevents - nout) * sizeof(struct kevent64_s));
-		int n = sys_kevent64(default_kq, NULL, 0, ev64, nevents - nout, 0, &zero);
+		struct kevent64_s* ev64 = __builtin_alloca(nevents * sizeof(struct kevent64_s));
+		int n = sys_kevent64(default_kq, NULL, 0, ev64, nevents, 0, &zero);
+		const int first = nout;
 		bool retry = false;
 
 		for (i = 0; i < n; i++)
@@ -949,6 +983,7 @@ static long kevent_qos_workq_async(const struct kevent_qos_s* changelist, int nc
 			else
 				kevent_64_to_qos(&ev64[i], &eventlist[nout++]);
 		}
+		wq_give_messages(&eventlist[first], nout - first, data_out, data_available, flags);
 		if (retry)
 			wq_retry();
 	}
@@ -1106,6 +1141,19 @@ static struct workloop* wl_get_locked(uint64_t id)
 	return free_slot;
 }
 
+// Pending events that a thread gets now: up to n, from the first on, as long as there is room for their messages
+static int wl_take_pending_locked(struct workloop* wl, struct kevent_qos_s* events, int n, unsigned long room)
+{
+	unsigned long size;
+
+	n = wq_messages_fit(wl->pending, n < wl->npending ? n : wl->npending, room, &size);
+	memmove(events, wl->pending, n * sizeof(struct kevent_qos_s));
+	wq_mark_last(events, n);
+	wl->npending -= n;
+	memmove(wl->pending, &wl->pending[n], wl->npending * sizeof(struct kevent_qos_s));
+	return n;
+}
+
 // There is a slot for the servicer: what is there now becomes its batch. Until now a delete finds its event among the
 // pending ones. False: nothing is left, or the workloop has an owner, and wl_bind_locked asks again when that ends.
 static bool wl_starting(struct wq_kevent_data* data)
@@ -1124,10 +1172,8 @@ static bool wl_starting(struct wq_kevent_data* data)
 			ev->flags &= ~(EV_ADD | EV_DELETE | EV_ERROR | EV_RECEIPT);
 			ev->data = 0;
 		}
-		memmove(&wl->batch.events[n], wl->pending, wl->npending * sizeof(struct kevent_qos_s));
-		wq_mark_last(&wl->batch.events[n], wl->npending);
-		n += wl->npending;
-		wl->npending = 0;
+		// what the worker has no room for waits until it asks for more, or for the next worker
+		n += wl_take_pending_locked(wl, &wl->batch.events[n], wl->npending, WQ_MESSAGES_MAX);
 	}
 	wl->batch.id = wl->id;
 	data->nevents = n;
@@ -1539,18 +1585,16 @@ long sys_kevent_id(unsigned long long id, const struct kevent_qos_s *changelist,
 	// The servicer (or a thread about to park) picks up events queued meanwhile
 	if (eventlist != NULL && nevents > nout)
 	{
+		const bool room = data_out != NULL && data_available != NULL;
+		int n = 0;
+
 		libsimple_lock_lock(&wl_lock);
 		struct workloop* wl = wl_get_locked(id);
-		if (wl != NULL && wl->npending > 0)
-		{
-			int n = wl->npending < nevents - nout ? wl->npending : nevents - nout;
-			memmove(&eventlist[nout], wl->pending, n * sizeof(struct kevent_qos_s));
-			wq_mark_last(&eventlist[nout], n);
-			memmove(wl->pending, &wl->pending[n], (wl->npending - n) * sizeof(struct kevent_qos_s));
-			wl->npending -= n;
-			nout += n;
-		}
+		if (wl != NULL)
+			n = wl_take_pending_locked(wl, &eventlist[nout], nevents - nout, room ? *data_available : ~0ul);
 		libsimple_lock_unlock(&wl_lock);
+		wq_give_messages(&eventlist[nout], n, data_out, data_available, flags);
+		nout += n;
 	}
 	return nout;
 }

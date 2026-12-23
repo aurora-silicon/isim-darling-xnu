@@ -87,6 +87,7 @@ HARNESS = r'''
 #define EV_EXTIDX_WL_ADDR 1
 #define EV_EXTIDX_WL_MASK 2
 #define EV_EXTIDX_WL_VALUE 3
+#define KEVENT_FLAG_STACK_DATA 0x08
 #define KEVENT_FLAG_PARKING 0x10
 #define KEVENT_FLAG_ERROR_EVENTS 0x20
 #define KEVENT_FLAG_WORKLOOP 0x400
@@ -631,11 +632,12 @@ static int race(int workloop)
 	struct kevent_qos_s ch, event = knote(EV_ONESHOT | EV_VANISHED);
 	struct kevent64_s receipt;
 	int deleted = 0, deferred = 0, wrong = 0;
-	const time_t end = time(NULL) + 5; /* (a busy machine may leave the two threads little time together) */
+	const time_t begin = time(NULL);
 	pthread_t worker;
 
 	pthread_create(&worker, NULL, starts, NULL);
-	for (int i = 0; i < 20000 && time(NULL) < end; i++) {
+	/* (a busy machine may leave the two threads little time together) */
+	for (int i = 0; i < 20000 && time(NULL) < begin + (deleted > 0 && deferred > 0 ? 5 : 15); i++) {
 		ch = knote(EV_ADD | EV_ENABLE);
 		answer = 0;
 		wq_apply_changes(&ch, 1, &receipt, workloop ? QUEUE : 0);
@@ -662,6 +664,7 @@ static int race(int workloop)
 	both();
 	pthread_join(worker, NULL);
 	expect("deleted and delivered, or neither", wrong, 0);
+	printf("%d deleted, %d delivered\n", deleted, deferred);
 	expect("both came first at times", deleted > 0 && deferred > 0, 1);
 	return failed;
 }

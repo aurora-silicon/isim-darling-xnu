@@ -91,6 +91,7 @@ HARNESS = r'''
 #define EVFILT_TIMER (-7)
 #define EVFILT_MACHPORT (-8)
 #define EVFILT_WORKLOOP (-17)
+#define KEVENT_FLAG_STACK_DATA 0x08
 #define KEVENT_FLAG_PARKING 0x10
 #define KEVENT_FLAG_ERROR_EVENTS 0x20
 #define KEVENT_FLAG_WORKLOOP 0x400
@@ -879,7 +880,7 @@ static int retries(const char* who)
 		__atomic_store_n(&no_threads, 1, __ATOMIC_RELEASE);
 		change(QUEUE, 0, EV_ADD | EV_ENABLE, NOTE_WL_THREAD_REQUEST);
 		usleep(1100000);
-		if (kevent_qos_workq_async(NULL, 0, events, 8, 0) != 0)
+		if (kevent_qos_workq_async(NULL, 0, events, 8, NULL, NULL, 0) != 0)
 			return done("it got the timer's event", false);
 		if (!wait_for(&blocks_run, 1))
 			return done("the block did not run", false);
