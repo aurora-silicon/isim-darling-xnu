@@ -632,7 +632,9 @@ extern void __simple_fprintf(int fd, const char* format, ...);
  */
 #define WL_MAX 256
 #define WL_EVENTS 64
-#define WL_WAITERS 64
+// x86Sim: every thread of the process that waits in a dispatch_sync has an entry, whatever the queue. There were 64:
+// the 65th thread got ENOMEM and libdispatch ended the app ("Unexpected error from kevent"). Unused ones cost nothing.
+#define WL_WAITERS 4096
 
 struct wl_batch
 {
@@ -671,6 +673,7 @@ struct wl_waiter
 
 static struct workloop wl_table[WL_MAX];
 static struct wl_waiter wl_waiters[WL_WAITERS];
+static int wl_waiters_end; // the entries from here on are unused: searches stop here
 static libsimple_lock_t wl_lock = LIBSIMPLE_LOCK_INITIALIZER;
 static int wl_log_fd = -1;
 
@@ -892,6 +895,14 @@ static bool wl_stale(struct workloop* wl, struct kevent_qos_s* ch)
 	return stale;
 }
 
+// Called with wl_lock held
+static void wl_waiter_free_locked(struct wl_waiter* w)
+{
+	w->used = false;
+	while (wl_waiters_end > 0 && !wl_waiters[wl_waiters_end - 1].used)
+		wl_waiters_end--;
+}
+
 // Apply one EVFILT_WORKLOOP change; returns 0 or a (positive) errno
 static int wl_change(uint64_t id, struct kevent_qos_s* ch)
 {
@@ -935,7 +946,7 @@ static int wl_change(uint64_t id, struct kevent_qos_s* ch)
 	else if (cmd == NOTE_WL_SYNC_WAIT || cmd == NOTE_WL_SYNC_WAKE)
 	{
 		struct wl_waiter* w = NULL;
-		for (i = 0; i < WL_WAITERS; i++)
+		for (i = 0; i < wl_waiters_end; i++)
 		{
 			if (wl_waiters[i].used && !wl_waiters[i].deleted && wl_waiters[i].workloop == id && wl_waiters[i].ident == ch->ident)
 			{
@@ -945,11 +956,13 @@ static int wl_change(uint64_t id, struct kevent_qos_s* ch)
 		}
 		if (w == NULL && (ch->flags & EV_ADD) && !(ch->flags & EV_DELETE))
 		{
-			for (i = 0; i < WL_WAITERS && wl_waiters[i].used; i++);
+			for (i = 0; i < wl_waiters_end && wl_waiters[i].used; i++);
 			if (i < WL_WAITERS)
 			{
 				w = &wl_waiters[i];
 				*w = (struct wl_waiter) { .workloop = id, .ident = ch->ident, .used = true };
+				if (i == wl_waiters_end)
+					wl_waiters_end++;
 			}
 			else
 				WLLOG("workloop: too many sync waiters\n");
@@ -968,7 +981,7 @@ static int wl_change(uint64_t id, struct kevent_qos_s* ch)
 			if (w->blocked)
 				w->deleted = true;
 			else
-				w->used = false;
+				wl_waiter_free_locked(w);
 		}
 		else if (cmd == NOTE_WL_SYNC_WAKE)
 		{
@@ -999,15 +1012,14 @@ static int wl_change(uint64_t id, struct kevent_qos_s* ch)
 	{
 		WLTRACE("  sync wait 0x%llx\n", (unsigned long long) ch->ident);
 		// x86Sim: blocked, a workqueue thread doesn't hold a workqueue slot (workq_kernreturn.c)
-		const bool wq_thread = wq_sync_wait_begin();
+		const int lent = wq_sync_wait_begin();
 		while (!__atomic_load_n(&waiter->woken, __ATOMIC_ACQUIRE))
 			sem_down(&waiter->sem, -1);
-		if (wq_thread)
-			wq_sync_wait_end();
+		wq_sync_wait_end(lent);
 		libsimple_lock_lock(&wl_lock);
 		waiter->blocked = false;
 		if (waiter->deleted)
-			waiter->used = false;
+			wl_waiter_free_locked(waiter);
 		libsimple_lock_unlock(&wl_lock);
 	}
 	return err;

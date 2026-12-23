@@ -34,6 +34,10 @@
 // not start while 64 dispatch_apply workers waited for it (SwiftLint's workers on SourceKitten's `xcrun -find swift`)
 #define WQ_MAX_THREADS	512
 #define WQ_MAX_CONSTRAINED	64
+// x86Sim: how many waiting threads may give up their slot at the same time, see wq_sync_wait_begin
+#define WQ_MAX_LENT	64
+#define WQ_LENT_THREAD	1
+#define WQ_LENT_CONSTRAINED	2
 extern void wq_dbg_line(const char* what, long a, long b, long c); // x86Sim debug (kevent_qos.c)
 
 #define WQOPS_QUEUE_ADD 1
@@ -76,6 +80,9 @@ extern void wq_dbg_line(const char* what, long a, long b, long c); // x86Sim deb
 static int workq_sem = WQ_MAX_THREADS; // max 512 threads in use
 // x86Sim: constrained (not overcommit / kevent / workloop / event manager) threads in use, see wq_spawn
 static int workq_constrained_sem = WQ_MAX_CONSTRAINED;
+// x86Sim: what may still be lent. Nothing sleeps on these two.
+static int workq_lend_sem = WQ_MAX_LENT;
+static int workq_lend_constrained_sem = WQ_MAX_LENT;
 static os_unfair_lock workq_parked_lock = OS_UNFAIR_LOCK_INIT;
 // static int workq_parked_threads = 0; // num spawned, but unused threads
 static int workq_parked[WQ_MAX_THREADS];
@@ -120,14 +127,15 @@ static struct wq_kevent_data* wq_event_pending = NULL;
 // x86Sim: kevent batches handed to workqueue threads, matched on return by the
 // events pointer (libpthread passes the same keventlist back). The single
 // wq_event_pending above gets overwritten by ordinary thread requests.
-static struct wq_kevent_data* wq_events_inflight[WQ_MAX_THREADS];
+#define WQ_MAX_INFLIGHT	(WQ_MAX_THREADS + WQ_MAX_LENT) // a waiting thread that gave up its slot can have one, too
+static struct wq_kevent_data* wq_events_inflight[WQ_MAX_INFLIGHT];
 static libsimple_lock_t wq_events_inflight_lock = LIBSIMPLE_LOCK_INITIALIZER;
 
 static void wq_event_inflight_add(struct wq_kevent_data* ev)
 {
 	int i;
 	libsimple_lock_lock(&wq_events_inflight_lock);
-	for (i = 0; i < WQ_MAX_THREADS; i++)
+	for (i = 0; i < WQ_MAX_INFLIGHT; i++)
 	{
 		if (wq_events_inflight[i] == NULL)
 		{
@@ -143,7 +151,7 @@ static struct wq_kevent_data* wq_event_inflight_take(const void* events)
 	struct wq_kevent_data* ev = NULL;
 	int i;
 	libsimple_lock_lock(&wq_events_inflight_lock);
-	for (i = 0; i < WQ_MAX_THREADS; i++)
+	for (i = 0; i < WQ_MAX_INFLIGHT; i++)
 	{
 		ev = wq_events_inflight[i];
 		if (ev != NULL && (ev->events == events || ((const char*) events >= (const char*) ev->events
@@ -214,6 +222,8 @@ static void wq_cap_init(void)
 		__atomic_fetch_sub(&workq_constrained_sem, WQ_MAX_CONSTRAINED - 24, __ATOMIC_ACQ_REL);
 		// and 64 in all (each thread's JIT state is large): the limit they had before the 512
 		__atomic_fetch_sub(&workq_sem, WQ_MAX_THREADS - 64, __ATOMIC_ACQ_REL);
+		// waiting threads don't run: with them it can be WQ_MAX_THREADS again
+		__atomic_fetch_add(&workq_lend_sem, WQ_MAX_THREADS - 64 - WQ_MAX_LENT, __ATOMIC_ACQ_REL);
 	}
 }
 
@@ -232,32 +242,46 @@ static void wq_start_one(int flags, struct wq_kevent_data* wq_event);
 static void wq_cpend_drain(void);
 
 // x86Sim: a workqueue thread blocking in a workloop sync wait (dispatch_sync on a queue another thread owns) stops
-// counting against the limits until it is woken, as XNU counts only threads that run. Each such waiter held a slot:
+// counting against the limits until it is woken. Each such waiter held a slot:
 // in a no-cache boot (everything translated on first use) BulletinBoard's dataProviderForSectionID: dispatch_sync'd
 // from 50 workers at once, the 64 were gone, and the queue's owner, ending its ownership, needed a thread that
-// could never start (wq_start_one's sem_down): SpringBoard stalled on the Apple logo for good. The waiters are
-// bounded by kevent_qos.c's WL_WAITERS. Woken, the thread takes its slots back without waiting (the count may go
-// below 0 for a while: no new thread starts until enough runs end).
-bool wq_sync_wait_begin(void)
+// could never start (wq_start_one's sem_down): SpringBoard stalled on the Apple logo for good. Woken, the thread takes
+// its slots back without waiting (the count may go below 0 for a while: no new thread starts until enough runs end).
+//
+// Only WQ_MAX_LENT threads at a time give up their slots; later ones keep theirs while they wait. Without a limit an
+// app with 1,000 blocks on a global queue that all wait for one serial queue would get 1,000 threads. XNU doesn't stop
+// earlier than this: there waiting threads count, 64 constrained ones and 512 in all.
+int wq_sync_wait_begin(void)
 {
 	if (_pthread_getspecific_direct(__PTK_DARLING_WQ_ENTRY_SP) == 0)
-		return false; // not a workqueue thread: it holds no slot
+		return 0; // not a workqueue thread: it holds no slot
+	if (!sem_trydown(&workq_lend_sem))
+		return 0;
 	const uintptr_t run_flags = (uintptr_t) _pthread_getspecific_direct(__PTK_DARLING_WQ_FLAGS);
+	int lent = WQ_LENT_THREAD;
 	sem_up(&workq_sem);
-	if (wq_flags_constrained(run_flags))
+	if (wq_flags_constrained(run_flags) && sem_trydown(&workq_lend_constrained_sem))
 	{
+		lent |= WQ_LENT_CONSTRAINED;
 		sem_up(&workq_constrained_sem);
 		wq_cpend_drain(); // constrained requests queued while the pool was full start now
 	}
-	return true;
+	return lent;
 }
 
-void wq_sync_wait_end(void)
+// First the slot, then the right to lend one: the other way round there could be a thread too many
+void wq_sync_wait_end(int lent)
 {
-	const uintptr_t run_flags = (uintptr_t) _pthread_getspecific_direct(__PTK_DARLING_WQ_FLAGS);
-	__atomic_sub_fetch(&workq_sem, 1, __ATOMIC_ACQ_REL);
-	if (wq_flags_constrained(run_flags))
+	if (lent & WQ_LENT_CONSTRAINED)
+	{
 		__atomic_sub_fetch(&workq_constrained_sem, 1, __ATOMIC_ACQ_REL);
+		__atomic_add_fetch(&workq_lend_constrained_sem, 1, __ATOMIC_ACQ_REL);
+	}
+	if (lent & WQ_LENT_THREAD)
+	{
+		__atomic_sub_fetch(&workq_sem, 1, __ATOMIC_ACQ_REL);
+		__atomic_add_fetch(&workq_lend_sem, 1, __ATOMIC_ACQ_REL);
+	}
 }
 
 // x86Sim (Speed 17): on arm64 a constrained request made while the capped constrained pool is full is queued here,
