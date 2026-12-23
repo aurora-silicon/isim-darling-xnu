@@ -204,8 +204,10 @@ static void merge(const struct kevent_qos_s* event)
 }
 static void* other(void* unused) /* another thread of the program, with the source of the first port */
 {
-	do {
+	for (;;) {
 		both(&meeting);
+		if (others == CALM)
+			return NULL;
 		if (others == DELETES)
 			expect("the owner's delete", change(0, EV_DELETE | EV_ENABLE, in_workloop), 0);
 		else if (others == ARMS) {
@@ -213,8 +215,7 @@ static void* other(void* unused) /* another thread of the program, with the sour
 			receive(0, 3000);
 		}
 		both(&meeting);
-	} while (others != CALM);
-	return NULL;
+	}
 }
 
 /* The worker: its stack ends where its pthread_t begins. It runs in turns with the test, on one thread */
@@ -308,7 +309,6 @@ static int between(int workloop, int what)
 		}
 	}
 	others = CALM;
-	both(&meeting);
 	both(&meeting);
 	pthread_join(thread, NULL);
 	return failed;
