@@ -9,6 +9,8 @@
 #include <_libkernel_init.h>
 
 #include <darling/emulation/xnu_syscall/bsd/impl/signal/sigaction.h>
+#include <darling/emulation/conversion/common_at.h>
+#include <darling/emulation/conversion/fcntl/open.h>
 #include <darling/emulation/conversion/signal/duct_signals.h>
 #include <darling/emulation/common/base.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/unistd/exit.h>
@@ -1013,6 +1015,88 @@ void restart_if_in_restartable_range(struct linux_ucontext* ctxt)
 #endif
 }
 
+#if defined(__aarch64__) || defined(__arm64__)
+// The name of the file mapped at ADDR (without its folder) and ADDR's offset in the file, from /proc/self/maps. An
+// empty name: the memory is of no file. False: nothing is mapped there, or the list can't be read.
+// Only raw Linux syscalls and the caller's memory, because the process may have ended in the middle of anything.
+static bool mapped_file(uint64_t addr, char* name, size_t size, uint64_t* offset)
+{
+	char buffer[512];
+	int fd = (int) LINUX_SYSCALL(__NR_openat, LINUX_AT_FDCWD, "/proc/self/maps", LINUX_O_RDONLY | LINUX_O_CLOEXEC, 0);
+	if (fd < 0)
+		return false;
+
+	// each line: start-end perms offset device inode [spaces path]
+	enum { START, END, PERMS, OFFSET, DEVICE, INODE, PATH, FIELDS } field = START;
+	uint64_t numbers[FIELDS] = {0};
+	size_t length = 0;
+	bool found = false;
+	long got;
+
+	while (!found && (got = LINUX_SYSCALL(__NR_read, fd, buffer, sizeof(buffer))) > 0)
+	{
+		for (long i = 0; i < got; i++)
+		{
+			char c = buffer[i];
+
+			if (c == '\n')
+			{
+				if (addr >= numbers[START] && addr < numbers[END])
+				{
+					found = true;
+					break;
+				}
+				field = START;
+				numbers[START] = numbers[END] = numbers[OFFSET] = 0;
+				length = 0;
+			}
+			else if (field == PATH)
+			{
+				if (c == '/' || (c == ' ' && length == 0))
+					length = 0;
+				else if (length + 1 < size)
+					name[length++] = c;
+			}
+			else if (c == ' ' || (c == '-' && field == START))
+				field++;
+			else if (c >= '0' && c <= '9')
+				numbers[field] = numbers[field] * 16 + (c - '0');
+			else if (c >= 'a' && c <= 'f')
+				numbers[field] = numbers[field] * 16 + (c - 'a' + 10);
+		}
+	}
+
+	LINUX_SYSCALL(__NR_close, fd);
+
+	if (!found)
+		return false;
+	name[length] = '\0';
+	*offset = numbers[OFFSET] + (addr - numbers[START]);
+	return true;
+}
+
+// Says where a program ends of a signal, in the server's log (DSERVER_LOG_CATEGORIES=kprintf). Only for a signal that no
+// debugger and no handler of the program took. abort() and a trap of a library's own check leave no other trace.
+static void report_fatal_signal(int linux_signum, const struct linux_ucontext* ctxt)
+{
+	if (ctxt == NULL || (linux_signum != LINUX_SIGSEGV && linux_signum != LINUX_SIGBUS && linux_signum != LINUX_SIGILL
+			&& linux_signum != LINUX_SIGTRAP && linux_signum != LINUX_SIGABRT))
+		return;
+
+	const struct linux_gregset* regs = &ctxt->uc_mcontext.gregs;
+	uint64_t pc = regs->pc, lr = regs->regs[30], pc_offset = 0, lr_offset = 0;
+	char pc_file[96], lr_file[96];
+
+	pc_file[0] = lr_file[0] = '\0';
+	mapped_file(pc, pc_file, sizeof(pc_file), &pc_offset);
+	mapped_file(lr, lr_file, sizeof(lr_file), &lr_offset);
+	__simple_kprintf("sigexc: fatal signal %d in PID %d at PC 0x%llx, fault_addr 0x%llx, SP 0x%llx, LR 0x%llx, PC in %s + 0x%llx, LR in %s + 0x%llx\n",
+			linux_signum, getpid(), (unsigned long long) pc, (unsigned long long) regs->fault_address,
+			(unsigned long long) regs->sp, (unsigned long long) lr,
+			pc_file[0] ? pc_file : "?", (unsigned long long) pc_offset, lr_file[0] ? lr_file : "?", (unsigned long long) lr_offset);
+}
+#endif
+
 void sigexc_handler(int linux_signum, struct linux_siginfo* info, struct linux_ucontext* ctxt)
 {
 #if defined(__aarch64__) || defined(__arm64__)
@@ -1117,12 +1201,7 @@ void sigexc_handler(int linux_signum, struct linux_siginfo* info, struct linux_u
 #ifdef __x86_64__
 	kern_printf("sigexc: have RIP 0x%llx\n", ctxt->uc_mcontext.gregs.rip);
 #elif defined(__aarch64__) || defined(__arm64__)
-	if (linux_signum == LINUX_SIGSEGV || linux_signum == LINUX_SIGBUS || linux_signum == LINUX_SIGILL)
-		kern_printf("sigexc: fatal signal %d in PID %d at PC 0x%llx, fault_addr 0x%llx, SP 0x%llx\n",
-			linux_signum, getpid(),
-			(unsigned long long)ctxt->uc_mcontext.gregs.pc,
-			(unsigned long long)ctxt->uc_mcontext.gregs.fault_address,
-			(unsigned long long)ctxt->uc_mcontext.gregs.sp);
+	kern_printf("sigexc: have PC 0x%llx\n", (unsigned long long)ctxt->uc_mcontext.gregs.pc);
 #endif
 
 	thread_t thread = mach_thread_self();
@@ -1233,6 +1312,9 @@ void sigexc_handler(int linux_signum, struct linux_siginfo* info, struct linux_u
 			else
 			{
 				kern_printf("sigexc: emulating default signal effects\n");
+#if defined(__aarch64__) || defined(__arm64__)
+				report_fatal_signal(linux_signum, ctxt);
+#endif
 				// Set handler to SIG_DFL
 				struct linux_sigaction sa;
 				sa.sa_sigaction = (linux_sig_handler*) NULL; // SIG_DFL
