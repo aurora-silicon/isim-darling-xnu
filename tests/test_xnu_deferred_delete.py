@@ -54,6 +54,7 @@ HARNESS = r'''
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <time.h>
 
 #define EV_ADD 0x0001
@@ -111,10 +112,18 @@ static long sys_kevent64(int kq, const struct kevent64_s* changes, int nchanges,
 	for (int i = 0; i < nchanges; i++) {
 		events[i] = changes[i];
 		events[i].flags |= EV_ERROR;
-		events[i].data = answer;
+		events[i].data = changes[i].filter == 0 ? EINVAL : answer;
 	}
 	return nchanges;
 }
+
+static bool no_memory;
+static void* sys_mmap(void* start, unsigned long len, int prot, int flags, int fd, long long pos)
+{
+	void* at = no_memory ? MAP_FAILED : mmap(start, len, prot, flags, fd, pos);
+	return at == MAP_FAILED ? (void*) -(long) ENOMEM : at;
+}
+static long sys_munmap(void* at, unsigned long len) { return munmap(at, len); }
 
 void sem_up(int* sem);
 int sem_down(int* sem, int timeout);
@@ -223,13 +232,84 @@ static int refused(int error)
 	return failed;
 }
 
+/* As many sources as a process likes. Each keeps its own workloop, and its own mark of a deferred delete */
+#define MANY 5000
+static struct kevent_qos_s nth(int i)
+{
+	/* ports, some of them with two sources; files; and timers, of which each workloop has one with the same number */
+	struct kevent_qos_s ev = i % 100 == 0 ? source(EVFILT_TIMER, 0x10, 0x100000 + i) : i % 3 == 0 ? source(EVFILT_VNODE, 3 + i % 500, 0x100000 + i)
+		: source(EVFILT_MACHPORT, 0x103 + (i / 2) * 0x100, 0x100000 + i);
+	ev.qos = 1 + i;
+	return ev;
+}
+static uint64_t home(int i) { return i % 5 == 1 ? 0 : QUEUE + 0x100 * i; }
+static int many(int unused)
+{
+	struct kevent_qos_s ev, one = source(EVFILT_MACHPORT, 0x99999903, 0x100);
+	struct kevent64_s receipt;
+	uint64_t workloop;
+
+	for (int turn = 0; turn < 2 && !failed; turn++) {
+		answer = 0;
+		for (int i = 0; i < MANY; i++) {
+			ev = nth(i);
+			ev.flags |= EV_ADD | EV_ENABLE;
+			wq_apply_changes(&ev, 1, &receipt, home(i));
+			expect("add", receipt.data, 0);
+		}
+		answer = EINPROGRESS;
+		for (int i = 0; i < MANY; i += 7) {
+			ev = nth(i);
+			ev.flags |= EV_DELETE;
+			wq_apply_changes(&ev, 1, &receipt, home(i));
+		}
+		answer = 0;
+		for (int i = 0; i < MANY && !failed; i++) {
+			ev = nth(i);
+			ev.qos = 0;
+			ev.ident = wl_kq_ident(home(i), &ev); /* as the kqueue has it */
+			expect("it is live", wq_knote_live(&ev), 1);
+			expect("its qos", wq_qos_lookup(&ev, &workloop), 1 + i);
+			expect("its workloop", workloop == home(i), 1);
+			expect("its number", ev.ident == nth(i).ident, 1);
+			wq_mark_last(&ev, 1);
+			expect("its last event says so", !!(ev.flags & EV_ONESHOT), i % 7 == 0);
+		}
+		for (int i = turn; i < MANY && !failed; i += 2) { /* (the second turn finds half of them already there) */
+			ev = nth(i);
+			ev.flags |= EV_DELETE | EV_ENABLE;
+			wq_apply_changes(&ev, 1, &receipt, home(i));
+			ev = nth(i);
+			expect("it is live after its end", wq_knote_live(&ev), 0);
+			ev = nth(i ^ 1);
+			expect("its neighbour is live", wq_knote_live(&ev), 1);
+		}
+	}
+	/* without memory for one more it is refused, as XNU does it, and the others stay */
+	no_memory = true;
+	int n = 0, error = 0;
+	while (n < 100000 && !error) {
+		one.udata = 0x1000000 + n;
+		if (!(error = say(one, EV_ADD | EV_ENABLE, 0)))
+			n++;
+	}
+	expect("the answer without memory", error, ENOMEM);
+	expect("a source that had no memory is live", wq_knote_live(&one), 0);
+	one.udata = 0x1000000;
+	expect("the first one is live", wq_knote_live(&one), 1);
+	expect("delete", say(one, EV_DELETE, 0), 0);
+	one.udata = 0x1000000 + n;
+	expect("then there is room for it", say(one, EV_ADD | EV_ENABLE, 0), 0);
+	return failed;
+}
+
 int main(int argc, char** argv)
 {
 	const int deletion = atoi(argv[1]);
 	struct kevent_qos_s event = knote(0);
 
 	if (argc > 2)
-		return !strcmp(argv[2], "refused") ? refused(deletion) : outside(deletion);
+		return !strcmp(argv[2], "refused") ? refused(deletion) : !strcmp(argv[2], "many") ? many(deletion) : outside(deletion);
 	expect("add", change(EV_ADD | EV_ENABLE, 0), 0);
 	wl_post_event(QUEUE, &event);
 	expect("a worker's events", batch(), 1);
@@ -297,6 +377,9 @@ class DeferredDelete(unittest.TestCase):
         for answer in (22, 9):  # EINVAL, EBADF
             with self.subTest(answer=answer):
                 self.check(answer, 'refused')
+
+    def test_any_number_of_sources(self):
+        self.check(0, 'many')
 
 
 if __name__ == '__main__':

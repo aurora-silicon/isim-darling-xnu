@@ -12,11 +12,13 @@
 #include <darling/emulation/xnu_syscall/bsd/impl/kqueue/kqueue.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/bsdthread/workq_kernreturn.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/kqueue/kevent64.h>
+#include <darling/emulation/xnu_syscall/bsd/impl/mman/mman.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/unistd/close.h>
 
 static int default_kq = -1;
 
 extern void* memmove(void* dst, const void* src, __SIZE_TYPE__ n);
+extern void* memcpy(void* dst, const void* src, __SIZE_TYPE__ n);
 
 static void kevent_qos_to_64(const struct kevent_qos_s *ev, struct kevent64_s* ev64);
 static void kevent_64_to_qos(const struct kevent64_s* ev64, struct kevent_qos_s *ev);
@@ -175,7 +177,7 @@ void kevent_64_to_qos(const struct kevent64_s* ev64, struct kevent_qos_s *ev)
 // pthread priority for QOS_CLASS_DEFAULT (thread QoS 4), unspecified relative priority
 #define WQ_KEVENT_PRIORITY 0x8ff
 #define PTHREAD_PRIORITY_EVENT_MANAGER_FLAG 0x02000000
-#define WQ_QOS_TABLE_SIZE 1024
+#define WQ_QOS_FIRST 256 // places to begin with; twice as many each time they are used up
 
 #define WQDBG(...) // __simple_printf(__VA_ARGS__)
 
@@ -190,14 +192,14 @@ struct wq_knote_qos
 {
 	uint64_t ident;
 	uint64_t udata;
-	int16_t filter;
-	bool used;
+	int16_t filter; // 0: a free place
 	bool last; // x86Sim: its delete was deferred (wq_mark_last)
 	uint32_t qos;
 	// workloop the knote was registered on with kevent_id (0: the workq kqueue)
 	uint64_t workloop;
 	// x86Sim: its ident in the shared kqueue (wl_kq_ident: a workloop's timers get one of their own)
 	uint64_t kq_ident;
+	uint32_t next; // the next one in its chain or among the free places: number + 1, 0: none
 };
 
 /*
@@ -215,71 +217,148 @@ static uint64_t wl_kq_ident(uint64_t workloop, const struct kevent_qos_s* ch)
 		return ch->ident;
 	return 0x7000000000000000ull | ((workloop << 8) & 0x0fffffffffffff00ull) | (ch->ident & 0xff);
 }
-static struct wq_knote_qos wq_qos_table[WQ_QOS_TABLE_SIZE];
+/*
+ * x86Sim: the table has room for every knote the process has. It had 1024 places, and once they were used up nobody knew
+ * any more which knotes were live, on which workloop, or deleted: events went to freed sources and to the wrong threads.
+ * Several times for each event it is asked for one knote, so they are in chains by ident and filter.
+ */
+static struct wq_knote_qos wq_qos_first[WQ_QOS_FIRST];
+static uint32_t wq_qos_first_heads[WQ_QOS_FIRST];
+static struct wq_knote_qos* wq_qos_table = wq_qos_first;
+static uint32_t* wq_qos_heads = wq_qos_first_heads;
+static uint32_t wq_qos_size = WQ_QOS_FIRST; // places, and chains: a power of 2
+static uint32_t wq_qos_top; // places that were ever used
+static uint32_t wq_qos_free;
 static libsimple_lock_t wq_qos_lock = LIBSIMPLE_LOCK_INITIALIZER;
-// x86Sim: set once a knote could not be recorded; from then on liveness is unknown
-static bool wq_qos_overflow;
+
+static uint32_t* wq_qos_chain(uint64_t ident, int16_t filter)
+{
+	// timers are all in one: one of a workloop is looked for by either of its two idents (wl_kq_ident), and there are few
+	uint64_t h = filter == EVFILT_TIMER ? 0 : ident;
+
+	h = (h ^ ((uint64_t) (uint16_t) filter << 48)) * 0x9e3779b97f4a7c15ull;
+	return &wq_qos_heads[(h >> 32) & (wq_qos_size - 1)];
+}
 
 static struct wq_knote_qos* wq_qos_find_locked(uint64_t ident, int16_t filter, uint64_t udata)
 {
 	struct wq_knote_qos* by_ident = NULL;
-	int i;
+	uint32_t n;
 
-	for (i = 0; i < WQ_QOS_TABLE_SIZE; i++)
+	for (n = *wq_qos_chain(ident, filter); n != 0; n = wq_qos_table[n - 1].next)
 	{
-		struct wq_knote_qos* e = &wq_qos_table[i];
-		if (!e->used || (e->ident != ident && e->kq_ident != ident) || e->filter != filter)
+		struct wq_knote_qos* e = &wq_qos_table[n - 1];
+		if ((e->ident != ident && e->kq_ident != ident) || e->filter != filter)
 			continue;
 		if (e->udata == udata)
 			return e;
-		by_ident = e;
+		if (by_ident == NULL)
+			by_ident = e; // the newest
 	}
 	return by_ident;
 }
 
-// Whether the change made a new entry
-static bool wq_qos_record(const struct kevent_qos_s* ch, uint64_t workloop)
+static void wq_qos_link_locked(struct wq_knote_qos* e)
+{
+	uint32_t* head = wq_qos_chain(e->ident, e->filter);
+
+	e->next = *head;
+	*head = (uint32_t) (e - wq_qos_table) + 1;
+}
+
+static bool wq_qos_grow_locked(void)
+{
+	const uint32_t size = wq_qos_size * 2;
+	struct wq_knote_qos* old = wq_qos_table;
+	struct wq_knote_qos* table = sys_mmap(NULL, size * (sizeof(*table) + sizeof(*wq_qos_heads)), PROT_READ | PROT_WRITE,
+		MAP_PRIVATE | MAP_ANON, -1, 0);
+	uint32_t i;
+
+	if ((uintptr_t) table >= (uintptr_t) -4095)
+		return false;
+	memcpy(table, old, wq_qos_top * sizeof(*table));
+	wq_qos_table = table;
+	wq_qos_heads = (uint32_t*) &table[size];
+	wq_qos_size = size;
+	for (i = 0; i < wq_qos_top; i++) // (it grows only when no place is free)
+		wq_qos_link_locked(&table[i]);
+	if (old != wq_qos_first)
+		sys_munmap(old, size / 2 * (sizeof(*table) + sizeof(*wq_qos_heads)));
+	return true;
+}
+
+static struct wq_knote_qos* wq_qos_new_locked(void)
 {
 	struct wq_knote_qos* e;
-	bool made = false;
-	int i;
+
+	if (wq_qos_free != 0)
+	{
+		e = &wq_qos_table[wq_qos_free - 1];
+		wq_qos_free = e->next;
+		return e;
+	}
+	if (wq_qos_top == wq_qos_size && !wq_qos_grow_locked())
+		return NULL;
+	return &wq_qos_table[wq_qos_top++];
+}
+
+static void wq_qos_free_locked(struct wq_knote_qos* e)
+{
+	const uint32_t n = (uint32_t) (e - wq_qos_table) + 1;
+	uint32_t* at = wq_qos_chain(e->ident, e->filter);
+
+	while (*at != n)
+		at = &wq_qos_table[*at - 1].next;
+	*at = e->next;
+	e->filter = 0;
+	e->next = wq_qos_free;
+	wq_qos_free = n;
+}
+
+enum wq_qos_change { WQ_QOS_THERE, WQ_QOS_MADE, WQ_QOS_NO_MEMORY };
+
+// What became of the change's entry: MADE if there was none before
+static enum wq_qos_change wq_qos_record(const struct kevent_qos_s* ch, uint64_t workloop)
+{
+	enum wq_qos_change what = WQ_QOS_THERE;
+	struct wq_knote_qos* e;
 
 	libsimple_lock_lock(&wq_qos_lock);
 	e = wq_qos_find_locked(ch->ident, ch->filter, ch->udata);
 	if (e != NULL && e->udata != ch->udata)
 		e = NULL;
 
-	if (ch->flags & EV_ADD)
+	if (e != NULL)
 	{
-		if (e == NULL)
-		{
-			for (i = 0; i < WQ_QOS_TABLE_SIZE && wq_qos_table[i].used; i++);
-			if (i < WQ_QOS_TABLE_SIZE)
-				e = &wq_qos_table[i];
-			else
-			{
-				__simple_printf("kevent workq: qos table full\n");
-				wq_qos_overflow = true;
-			}
-		}
-		if (e != NULL)
-		{
-			e->ident = ch->ident;
-			e->kq_ident = wl_kq_ident(workloop, ch);
-			e->filter = ch->filter;
-			e->udata = ch->udata;
+		if ((ch->flags & EV_ADD) || ch->qos != 0)
 			e->qos = ch->qos;
-			if (!e->used || workloop != 0)
+		if (ch->flags & EV_ADD)
+		{
+			if (workloop != 0)
 				e->workloop = workloop;
-			made = !e->used;
-			e->used = true;
+			e->kq_ident = wl_kq_ident(workloop, ch);
 			e->last = false;
 		}
 	}
-	else if (e != NULL && ch->qos != 0)
-		e->qos = ch->qos;
+	else if (ch->flags & EV_ADD)
+	{
+		what = WQ_QOS_NO_MEMORY;
+		if ((e = wq_qos_new_locked()) != NULL)
+		{
+			*e = (struct wq_knote_qos) {
+				.ident = ch->ident,
+				.udata = ch->udata,
+				.filter = ch->filter,
+				.qos = ch->qos,
+				.workloop = workloop,
+				.kq_ident = wl_kq_ident(workloop, ch),
+			};
+			wq_qos_link_locked(e);
+			what = WQ_QOS_MADE;
+		}
+	}
 	libsimple_lock_unlock(&wq_qos_lock);
-	return made;
+	return what;
 }
 
 static void wq_qos_forget(const struct kevent_qos_s* ch)
@@ -289,7 +368,7 @@ static void wq_qos_forget(const struct kevent_qos_s* ch)
 	libsimple_lock_lock(&wq_qos_lock);
 	e = wq_qos_find_locked(ch->ident, ch->filter, ch->udata);
 	if (e != NULL && e->udata == ch->udata)
-		e->used = false;
+		wq_qos_free_locked(e);
 	libsimple_lock_unlock(&wq_qos_lock);
 }
 
@@ -309,8 +388,6 @@ static bool wq_knote_live_locked(const struct kevent_qos_s* ev)
 {
 	struct wq_knote_qos* e;
 
-	if (wq_qos_overflow)
-		return true;
 	e = wq_qos_find_locked(ev->ident, ev->filter, ev->udata);
 	if (e == NULL)
 		return false;
@@ -383,32 +460,41 @@ static int wq_apply_changes(const struct kevent_qos_s* changelist, int nchanges,
 {
 	struct kevent64_s* ch64 = __builtin_alloca(nchanges * sizeof(struct kevent64_s));
 	struct kevent64_s* rc = receipts ? receipts : __builtin_alloca(nchanges * sizeof(struct kevent64_s));
-	bool* made = __builtin_alloca(nchanges * sizeof(bool));
+	enum wq_qos_change* entry = __builtin_alloca(nchanges * sizeof(*entry));
 	struct timespec zero = {};
 	int i, nr;
 
 	for (i = 0; i < nchanges; i++)
 	{
 		// before the kqueue has the knote: its event can come at once
-		made[i] = !(changelist[i].flags & EV_DELETE) && wq_qos_record(&changelist[i], workloop);
+		entry[i] = (changelist[i].flags & EV_DELETE) ? WQ_QOS_THERE : wq_qos_record(&changelist[i], workloop);
 		kevent_qos_to_64(&changelist[i], &ch64[i]);
 		ch64[i].ident = wl_kq_ident(workloop, &changelist[i]); // x86Sim
 		ch64[i].flags |= EV_RECEIPT;
+		if (entry[i] == WQ_QOS_NO_MEMORY)
+			ch64[i].filter = 0; // no such filter: the kqueue refuses it, in its place among the others
 		if (changelist[i].filter == EVFILT_TIMER)
 			wq_dbg_line("timer-change", (long) changelist[i].ident, ((long) (uint16_t) changelist[i].flags << 32) | changelist[i].fflags, (long) changelist[i].data);
 	}
 	nr = sys_kevent64(default_kq, ch64, nchanges, rc, nchanges, 0, &zero);
 	// x86Sim: receipts carry the ident the caller registered (wl_kq_ident)
 	for (i = 0; i < nr && i < nchanges; i++)
+	{
 		if (rc[i].ident == ch64[i].ident && ch64[i].ident != changelist[i].ident)
 			rc[i].ident = changelist[i].ident;
+		if (entry[i] == WQ_QOS_NO_MEMORY)
+		{
+			rc[i].filter = changelist[i].filter;
+			rc[i].data = ENOMEM; // as XNU has it for an EV_ADD without memory for the knote
+		}
+	}
 	for (i = 0; i < nchanges; i++)
 	{
 		const long error = nr < 0 ? -nr : i < nr && (rc[i].flags & EV_ERROR) ? (long) rc[i].data : 0;
 
 		// x86Sim: no knote came of a failed EV_ADD, and libdispatch never deletes its source. (trustd filled the table
 		// with file watches that the kqueue had refused.)
-		if (made[i] && error != 0)
+		if (entry[i] == WQ_QOS_MADE && error != 0)
 			wq_qos_forget(&changelist[i]);
 		if (!(changelist[i].flags & EV_DELETE) || nr < 0)
 			continue;
