@@ -627,7 +627,8 @@ class SyncWaiterTests(unittest.TestCase):
         return run.stdout
 
     def test_any_number_of_threads_can_wait(self):
-        for n in (1, 64, 65, 80, 500, 2000):
+        # the table has room for 4,096; the others wait for a place in it
+        for n in (1, 64, 65, 80, 500, 2000, 4200):
             with self.subTest(threads=n):
                 self.check('threads', n)
 
@@ -672,8 +673,9 @@ class SyncWaiterTests(unittest.TestCase):
                 self.check('cancels', n)
 
     def test_many_serial_queues_are_busy_at_once(self):
-        # 512 blocks run; with more queues than that, the batches of the others wait for a thread meanwhile
-        for n in (1, 257, 500, 600, 1000):
+        # 512 blocks run; with more queues than that, the batches of the others wait for a thread meanwhile. The table has
+        # room for 1,024 busy queues; the threads that ask for more wait for a place in it
+        for n in (1, 257, 500, 600, 1000, 1100):
             with self.subTest(queues=n):
                 self.check('queues', n, 'native', 0)
 

@@ -807,6 +807,14 @@ static void wl_purge_locked(struct workloop* wl, const struct kevent_qos_s* ch)
 	wl->npending = n;
 }
 
+// A table is full: time for an entry to become free. libdispatch does the same when the kernel has no memory (it sleeps
+// for a second and asks again), but it ends the app when a change is refused.
+static void wl_wait_for_room(void)
+{
+	static int never;
+	sem_down(&never, 1);
+}
+
 static void wl_post_event(uint64_t id, const struct kevent_qos_s* ev)
 {
 	struct workloop* wl;
@@ -815,22 +823,25 @@ static void wl_post_event(uint64_t id, const struct kevent_qos_s* ev)
 	WLTRACE("event 0x%llx: ident=0x%llx filter=%d flags=0x%x fflags=0x%x data=0x%llx ext=%llx,%llx\n",
 		(unsigned long long) id, (unsigned long long) ev->ident, ev->filter, ev->flags, ev->fflags,
 		(unsigned long long) ev->data, (unsigned long long) ev->ext[0], (unsigned long long) ev->ext[1]);
-	libsimple_lock_lock(&wl_lock);
-	// x86Sim: a delete recorded before this is skipped here; one recorded after purges it
-	if (!wq_knote_live(ev))
+	for (;;)
 	{
+		libsimple_lock_lock(&wl_lock);
+		// x86Sim: a delete recorded before this is skipped here; one recorded after purges it
+		if (!wq_knote_live(ev))
+		{
+			libsimple_lock_unlock(&wl_lock);
+			return;
+		}
+		if ((wl = wl_get_locked(id)) != NULL)
+			break;
 		libsimple_lock_unlock(&wl_lock);
-		return;
+		wl_wait_for_room();
 	}
-	wl = wl_get_locked(id);
-	if (wl != NULL)
-	{
-		if (wl->npending < WL_EVENTS)
-			wl->pending[wl->npending++] = *ev;
-		else
-			WLLOG("workloop 0x%llx: event queue full\n", (unsigned long long) id);
-		request = wl_bind_locked(wl);
-	}
+	if (wl->npending < WL_EVENTS)
+		wl->pending[wl->npending++] = *ev;
+	else
+		WLLOG("workloop 0x%llx: event queue full\n", (unsigned long long) id);
+	request = wl_bind_locked(wl);
 	libsimple_lock_unlock(&wl_lock);
 
 	if (request)
@@ -908,7 +919,7 @@ static void wl_waiter_free_locked(struct wl_waiter* w)
 		wl_waiters_end--;
 }
 
-// Apply one EVFILT_WORKLOOP change; returns 0 or a (positive) errno
+// Apply one EVFILT_WORKLOOP change; returns 0 or a (positive) errno. ENOMEM: a table is full, and the change can be made again.
 static int wl_change(uint64_t id, struct kevent_qos_s* ch)
 {
 	uint32_t cmd = ch->fflags & NOTE_WL_COMMANDS_MASK;
@@ -1055,7 +1066,13 @@ long sys_kevent_id(unsigned long long id, const struct kevent_qos_s *changelist,
 		if (is_sync_ipc(ch))
 			err = 0;
 		else if (ch->filter == EVFILT_WORKLOOP)
-			err = wl_change(id, ch);
+		{
+			while ((err = wl_change(id, ch)) == ENOMEM)
+			{
+				wl_wait_for_room();
+				*ch = changelist[i];
+			}
+		}
 		else
 		{
 			struct kevent64_s rc;
