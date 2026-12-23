@@ -301,6 +301,15 @@ static struct wq_kevent_data** wq_batch_last = &wq_batch_first;
 #define WQ_KINDS	40
 static struct { int flags, count; } wq_wanted[WQ_KINDS];
 
+// Which of two kinds starts first, as in XNU: the event manager, then the higher QoS, then a cooperative request (a pool
+// that keeps asking would keep Swift's tasks waiting). But first what needs no constrained slot.
+static int wq_rank(int flags)
+{
+	if (flags & WQ_FLAG_THREAD_EVENT_MANAGER)
+		return 1 << 30;
+	return (wq_flags_constrained(flags) ? 0 : 1 << 20) + (flags & WQ_FLAG_THREAD_PRIO_MASK) * 2 + !!(flags & WQ_FLAG_THREAD_COOPERATIVE);
+}
+
 // Called with wq_request_lock held: takes the next request and the slots it needs, or returns false
 static bool wq_request_take_locked(int* flags, struct wq_kevent_data** wq_event)
 {
@@ -309,7 +318,12 @@ static bool wq_request_take_locked(int* flags, struct wq_kevent_data** wq_event)
 	if (!wq_slot_take(&workq_sem, &workq_all_sem))
 		return false;
 
-	if ((*wq_event = wq_batch_first) != NULL)
+	for (i = 0; i < WQ_KINDS; i++)
+		if (wq_wanted[i].count > 0 && (best == -1 || wq_rank(wq_wanted[i].flags) > wq_rank(wq_wanted[best].flags)))
+			best = i;
+
+	*wq_event = wq_batch_first;
+	if (*wq_event != NULL && (best == -1 || !(wq_wanted[best].flags & WQ_FLAG_THREAD_EVENT_MANAGER)))
 	{
 		if ((wq_batch_first = (*wq_event)->next) == NULL)
 			wq_batch_last = &wq_batch_first;
@@ -317,16 +331,7 @@ static bool wq_request_take_locked(int* flags, struct wq_kevent_data** wq_event)
 		return true;
 	}
 
-	// first what needs no constrained slot, then the higher QoS
-	for (i = 0; i < WQ_KINDS; i++)
-	{
-		if (wq_wanted[i].count == 0)
-			continue;
-		if (best == -1 || (wq_flags_constrained(wq_wanted[i].flags) != wq_flags_constrained(wq_wanted[best].flags)
-				? !wq_flags_constrained(wq_wanted[i].flags)
-				: (wq_wanted[i].flags & WQ_FLAG_THREAD_PRIO_MASK) > (wq_wanted[best].flags & WQ_FLAG_THREAD_PRIO_MASK)))
-			best = i;
-	}
+	*wq_event = NULL;
 	if (best == -1 || (wq_flags_constrained(wq_wanted[best].flags)
 			&& !wq_slot_take(&workq_constrained_sem, &workq_constrained_all_sem)))
 	{
@@ -407,11 +412,13 @@ static void wq_request(int flags, struct wq_kevent_data* wq_event, int affinity)
 	if (wq_event != NULL)
 	{
 		wq_event->flags = flags;
-		wq_event->next = NULL;
-		*wq_batch_last = wq_event;
-		wq_batch_last = &wq_event->next;
+		// the event manager's is first in line, too: there is one at most
+		struct wq_kevent_data** place = (flags & WQ_FLAG_THREAD_EVENT_MANAGER) ? &wq_batch_first : wq_batch_last;
+		if ((wq_event->next = *place) == NULL)
+			wq_batch_last = &wq_event->next;
+		*place = wq_event;
 	}
-	else
+	else if (affinity > 0)
 	{
 		for (i = 0; i < WQ_KINDS - 1 && wq_wanted[i].flags != flags && wq_wanted[i].flags != 0; i++);
 		wq_wanted[i].flags = flags;

@@ -279,10 +279,28 @@ struct start { struct kevent_qos_s* events; int flags, nevents; };
 static __thread struct start run;
 static __thread jmp_buf entry;
 
+static char order[16]; /* the runs, when only one slot is free */
+static int order_n = -1;
+static char kind(void)
+{
+	if (run.flags & WQ_FLAG_THREAD_EVENT_MANAGER)
+		return 'M';
+	if (run.events != NULL)
+		return 'e';
+	if (run.flags & WQ_FLAG_THREAD_OVERCOMMIT)
+		return 'o';
+	return ((run.flags & 7) == 5 ? 'H' : 'L') + (run.flags & WQ_FLAG_THREAD_COOPERATIVE ? 'a' - 'A' : 0);
+}
+
 /* One run of a worker, as libpthread and libdispatch do it. It ends in the kernel. */
 static void* worker_runs(void)
 {
 	const bool counts = wq_flags_constrained(run.flags);
+	const int at = __atomic_load_n(&order_n, __ATOMIC_ACQUIRE);
+	if (at >= 0) {
+		order[at & 15] = kind();
+		__atomic_store_n(&order_n, at + 1, __ATOMIC_RELEASE);
+	}
 	grow(&workers, &most_workers);
 	if (counts)
 		grow(&constrained, &most_constrained);
@@ -596,6 +614,28 @@ static int sources(const char* where)
 	return done("a batch was not given back", used == 0);
 }
 
+/* Every slot is taken; then one gets free, and the requests kept meanwhile run on it one after the other */
+static int in_order(const char* wanted)
+{
+	struct kevent_qos_s ev = event(1);
+	if (!every_slot_taken())
+		return done("not every slot is taken", false);
+	__atomic_store_n(&order_n, 0, __ATOMIC_RELEASE);
+	sys_workq_kernreturn(WQOPS_QUEUE_REQTHREADS, NULL, 1, 2 << 8);
+	sys_workq_kernreturn(WQOPS_QUEUE_REQTHREADS2, NULL, 1, 2 << 8);
+	sys_workq_kernreturn(WQOPS_QUEUE_REQTHREADS, NULL, 1, 5 << 8);
+	sys_workq_kernreturn(WQOPS_QUEUE_REQTHREADS2, NULL, 1, 5 << 8);
+	sys_workq_kernreturn(WQOPS_QUEUE_REQTHREADS, NULL, 1, 2 << 8 | _PTHREAD_PRIORITY_OVERCOMMIT_FLAG);
+	wq_deliver(&ev, 1, WQ_KEVENT_PRIORITY);
+	wq_deliver(&ev, 1, PTHREAD_PRIORITY_EVENT_MANAGER_FLAG);
+	sys_workq_kernreturn(WQOPS_QUEUE_REQTHREADS, NULL, 1, _PTHREAD_PRIORITY_EVENT_MANAGER_FLAG);
+	sem_up(&go_on);
+	wait_for(&order_n, strlen(wanted));
+	usleep(100000);
+	fprintf(stderr, "order %s\n", order);
+	return done("another order", !strcmp(order, wanted));
+}
+
 /* No thread can be created for a while: what was asked for runs later, once, and each slot is given back */
 static void* posts(void* queue)
 {
@@ -817,6 +857,8 @@ int main(int argc, char** argv)
 		return cancels(n);
 	if (!strcmp(what, "sources"))
 		return sources(argv[4]);
+	if (!strcmp(what, "order"))
+		return in_order(argv[4]);
 	if (!strcmp(what, "shortage"))
 		return shortage(argv[4]);
 	if (!strcmp(what, "owner"))
@@ -912,6 +954,10 @@ class SyncWaiterTests(unittest.TestCase):
         for where in ('queue', 'no queue'):
             with self.subTest(events=where):
                 self.check('sources', 0, 'native', where)
+
+    def test_the_event_manager_and_the_higher_qos_come_first(self):
+        # M event manager, e events, o overcommit; the pool's at a high and a low QoS, small letters: cooperative
+        self.check('order', 0, 'native', 'MMeohHlL')
 
     def test_a_thread_that_cannot_be_created_is_tried_again(self):
         cases = ('queue', 'no queue', 'pool', 'return', 'wait')
