@@ -237,9 +237,11 @@ static struct wq_knote_qos* wq_qos_find_locked(uint64_t ident, int16_t filter, u
 	return by_ident;
 }
 
-static void wq_qos_record(const struct kevent_qos_s* ch, uint64_t workloop)
+// Whether the change made a new entry
+static bool wq_qos_record(const struct kevent_qos_s* ch, uint64_t workloop)
 {
 	struct wq_knote_qos* e;
+	bool made = false;
 	int i;
 
 	libsimple_lock_lock(&wq_qos_lock);
@@ -247,13 +249,7 @@ static void wq_qos_record(const struct kevent_qos_s* ch, uint64_t workloop)
 	if (e != NULL && e->udata != ch->udata)
 		e = NULL;
 
-	if (ch->flags & EV_DELETE)
-	{
-		// x86Sim: see wq_apply_changes: only called once the delete took effect
-		if (e != NULL)
-			e->used = false;
-	}
-	else if (ch->flags & EV_ADD)
+	if (ch->flags & EV_ADD)
 	{
 		if (e == NULL)
 		{
@@ -275,12 +271,25 @@ static void wq_qos_record(const struct kevent_qos_s* ch, uint64_t workloop)
 			e->qos = ch->qos;
 			if (!e->used || workloop != 0)
 				e->workloop = workloop;
+			made = !e->used;
 			e->used = true;
 			e->last = false;
 		}
 	}
 	else if (e != NULL && ch->qos != 0)
 		e->qos = ch->qos;
+	libsimple_lock_unlock(&wq_qos_lock);
+	return made;
+}
+
+static void wq_qos_forget(const struct kevent_qos_s* ch)
+{
+	struct wq_knote_qos* e;
+
+	libsimple_lock_lock(&wq_qos_lock);
+	e = wq_qos_find_locked(ch->ident, ch->filter, ch->udata);
+	if (e != NULL && e->udata == ch->udata)
+		e->used = false;
 	libsimple_lock_unlock(&wq_qos_lock);
 }
 
@@ -374,13 +383,14 @@ static int wq_apply_changes(const struct kevent_qos_s* changelist, int nchanges,
 {
 	struct kevent64_s* ch64 = __builtin_alloca(nchanges * sizeof(struct kevent64_s));
 	struct kevent64_s* rc = receipts ? receipts : __builtin_alloca(nchanges * sizeof(struct kevent64_s));
+	bool* made = __builtin_alloca(nchanges * sizeof(bool));
 	struct timespec zero = {};
 	int i, nr;
 
 	for (i = 0; i < nchanges; i++)
 	{
-		if (!(changelist[i].flags & EV_DELETE))
-			wq_qos_record(&changelist[i], workloop);
+		// before the kqueue has the knote: its event can come at once
+		made[i] = !(changelist[i].flags & EV_DELETE) && wq_qos_record(&changelist[i], workloop);
 		kevent_qos_to_64(&changelist[i], &ch64[i]);
 		ch64[i].ident = wl_kq_ident(workloop, &changelist[i]); // x86Sim
 		ch64[i].flags |= EV_RECEIPT;
@@ -392,19 +402,22 @@ static int wq_apply_changes(const struct kevent_qos_s* changelist, int nchanges,
 	for (i = 0; i < nr && i < nchanges; i++)
 		if (rc[i].ident == ch64[i].ident && ch64[i].ident != changelist[i].ident)
 			rc[i].ident = changelist[i].ident;
-	// x86Sim: a knote stays live until its delete succeeds (or it is not there at all): a
-	// deferred delete (EINPROGRESS) still has its in-flight event to deliver
 	for (i = 0; i < nchanges; i++)
 	{
+		const long error = nr < 0 ? -nr : i < nr && (rc[i].flags & EV_ERROR) ? (long) rc[i].data : 0;
+
+		// x86Sim: no knote came of a failed EV_ADD, and libdispatch never deletes its source. (trustd filled the table
+		// with file watches that the kqueue had refused.)
+		if (made[i] && error != 0)
+			wq_qos_forget(&changelist[i]);
 		if (!(changelist[i].flags & EV_DELETE) || nr < 0)
 			continue;
-		if (i < nr && (rc[i].flags & EV_ERROR) && rc[i].data != 0 && rc[i].data != ENOENT)
-		{
-			if (rc[i].data == EINPROGRESS)
-				wq_delete_deferred(&changelist[i]);
-			continue;
-		}
-		wq_qos_record(&changelist[i], workloop);
+		// x86Sim: a knote stays live until its delete succeeds (or it is not there at all): a
+		// deferred delete (EINPROGRESS) still has its in-flight event to deliver
+		if (error == EINPROGRESS)
+			wq_delete_deferred(&changelist[i]);
+		else if (error == 0 || error == ENOENT)
+			wq_qos_forget(&changelist[i]);
 	}
 	// callers without receipts get no results, as before
 	return receipts == NULL && nr > 0 ? 0 : nr;

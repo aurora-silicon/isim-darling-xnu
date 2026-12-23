@@ -1,4 +1,6 @@
-"""kevent_id: a deleted source's queued event goes with it, unless the deletion is deferred.
+"""kevent_qos, kevent_id: which event sources are live, and what becomes of an event whose source is deleted.
+
+A deleted source's queued event goes with it, unless the deletion is deferred.
 
 A deletion that gets EINPROGRESS is deferred: libdispatch keeps the source until its event
 has come. The event may wait in the workloop's queue at that moment, and nothing else ends
@@ -63,6 +65,7 @@ HARNESS = r'''
 #define EV_DISPATCH 0x0080
 #define EV_UDATA_SPECIFIC 0x0100
 #define EV_ERROR 0x4000
+#define EVFILT_VNODE (-4)
 #define EVFILT_TIMER (-7)
 #define EVFILT_MACHPORT (-8)
 #define EVFILT_WORKLOOP (-17)
@@ -186,13 +189,48 @@ static int outside(int deletion)
 	return failed;
 }
 
+/* The answer to a change of a source on no workloop */
+static int say(struct kevent_qos_s ch, int flags, int kqueue_says)
+{
+	struct kevent64_s receipt;
+
+	ch.flags |= flags;
+	answer = kqueue_says;
+	return wq_apply_changes(&ch, 1, &receipt, 0) == 1 ? receipt.data : -1;
+}
+static struct kevent_qos_s source(int filter, uint64_t ident, uint64_t udata)
+{
+	return (struct kevent_qos_s) { .ident = ident, .filter = filter, .flags = SOURCE, .udata = udata };
+}
+
+/* The kqueue refuses file watches: nobody deletes those, and nothing of them may stay */
+static int refused(int error)
+{
+	struct kevent_qos_s good = source(EVFILT_VNODE, 7, 0x100), bad, late = source(EVFILT_MACHPORT, 0x903, 0x200);
+
+	expect("add", say(good, EV_ADD | EV_ENABLE, 0), 0);
+	for (int i = 0; i < 5000; i++) {
+		bad = source(EVFILT_VNODE, 8 + i % 50, 0x1000 + 16 * i);
+		expect("a refused add", say(bad, EV_ADD | EV_ENABLE, error), error);
+		expect("a refused source is live", wq_knote_live(&bad), 0);
+	}
+	expect("add after them", say(late, EV_ADD | EV_ENABLE, 0), 0);
+	expect("the last source is live", wq_knote_live(&late), 1);
+	expect("delete", say(late, EV_DELETE, 0), 0);
+	expect("the deleted source is live", wq_knote_live(&late), 0);
+	/* one that was there before is still there */
+	expect("a change that is refused", say(good, EV_ADD | EV_ENABLE, error), error);
+	expect("the first source is live", wq_knote_live(&good), 1);
+	return failed;
+}
+
 int main(int argc, char** argv)
 {
 	const int deletion = atoi(argv[1]);
 	struct kevent_qos_s event = knote(0);
 
 	if (argc > 2)
-		return outside(deletion);
+		return !strcmp(argv[2], "refused") ? refused(deletion) : outside(deletion);
 	expect("add", change(EV_ADD | EV_ENABLE, 0), 0);
 	wl_post_event(QUEUE, &event);
 	expect("a worker's events", batch(), 1);
@@ -255,6 +293,11 @@ class DeferredDelete(unittest.TestCase):
         for answer in (115, 0, 2, 9):
             with self.subTest(answer=answer):
                 self.check(answer, 'outside')
+
+    def test_refused_sources_leave_nothing(self):
+        for answer in (22, 9):  # EINVAL, EBADF
+            with self.subTest(answer=answer):
+                self.check(answer, 'refused')
 
 
 if __name__ == '__main__':
