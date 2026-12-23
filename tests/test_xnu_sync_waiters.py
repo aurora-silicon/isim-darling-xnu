@@ -335,9 +335,10 @@ static int threads(int n)
 
 /* N blocks on a global queue (constrained workers) or on serial queues of their own (overcommit) wait for a queue. WAIT
  * of them get a thread; behind the tenth waiter there is a block, which needs one more. NEED: the queue's owner first
- * waits for another block of the global queue. */
-static int pool(int n, int flags, int wait, bool needs)
+ * waits for another block of the global queue. ASKS: it adds a block, for which there is no slot, and must not be held. */
+static int pool(int n, int flags, int wait, const char* extra)
 {
+	const bool needs = !strcmp(extra, "needs");
 	int limit, limit_constrained;
 	q_busy = true;
 	wq_cap_init();
@@ -352,6 +353,11 @@ static int pool(int n, int flags, int wait, bool needs)
 		return done("not as many threads wait as should", false);
 	if (needs && !wait_for(&needed_ran, 1))
 		return done("the block the owner waits for got no thread", false);
+	if (!strcmp(extra, "asks")) {
+		__atomic_add_fetch(&items, 1, __ATOMIC_ACQ_REL);
+		wq_spawn(flags, NULL, 1);
+		n++;
+	}
 	hand_over();
 	if (!wait_for(&synced, n) || !wait_for(&blocks_run, 1) || !wait_for(&workers, 0))
 		return done("stalled", false);
@@ -420,7 +426,7 @@ int main(int argc, char** argv)
 		return threads(n);
 	if (!strcmp(what, "pairs"))
 		return pairs(n);
-	return pool(n, !strcmp(what, "serial") ? WQ_FLAG_THREAD_OVERCOMMIT : 0, atoi(argv[4]), argc > 5);
+	return pool(n, !strcmp(what, "serial") ? WQ_FLAG_THREAD_OVERCOMMIT : 0, atoi(argv[4]), argc > 5 ? argv[5] : "");
 }
 '''
 
@@ -457,7 +463,7 @@ class SyncWaiterTests(unittest.TestCase):
     def test_blocks_of_a_global_queue_wait_for_a_serial_queue(self):
         # 64 waiting workers give up their slots; then come as many as there are constrained slots, 64 or 24
         for kind, limit in (('native', 128), ('translated', 88)):
-            for n in (50, 64, 65, 80, *([300] if kind == 'translated' else [])):
+            for n in (50, 64, 65, 80, 300):
                 with self.subTest(kind=kind, blocks=n):
                     out = self.check('global', n, kind, min(n, limit))
                     self.assertIn(f'{min(n, limit)} constrained', out)
@@ -474,6 +480,12 @@ class SyncWaiterTests(unittest.TestCase):
             for n in (63, 64, 80):
                 with self.subTest(kind=kind, blocks=n):
                     self.check('global', n, kind, n, 'needs')
+
+    def test_the_owner_is_not_held_when_it_asks_for_a_worker(self):
+        # every constrained slot is taken: the request has to wait, not the thread that makes it
+        for kind, limit in (('native', 128), ('translated', 88)):
+            with self.subTest(kind=kind):
+                self.check('global', limit, kind, limit, 'asks')
 
 
 if __name__ == '__main__':

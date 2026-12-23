@@ -284,10 +284,11 @@ void wq_sync_wait_end(int lent)
 	}
 }
 
-// x86Sim (Speed 17): on arm64 a constrained request made while the capped constrained pool is full is queued here,
-// as XNU queues it, instead of blocking the requester in sem_down. A requester blocked there could be a worker the
-// pool was waiting for: geod again sat with 24 workers in futex waits and Maps' main thread black for good (Speed 17
-// run fb). A worker whose run ends, and every new request, start queued ones while a constrained slot is free.
+// x86Sim (Speed 17): a constrained request made while the constrained pool is full is queued here, as XNU queues it,
+// instead of blocking the requester in sem_down. A requester blocked there could be a worker the pool was waiting for:
+// geod again sat with 24 workers in futex waits and Maps' main thread black for good (Speed 17 run fb). First only for
+// translated processes, whose pool is the smaller one; with 64 busy workers any dispatch_async to a global queue, also
+// one of the main thread, was held in the same way. A worker whose run ends, and every new request, start queued ones while a constrained slot is free.
 static libsimple_lock_t wq_cpend_lock = LIBSIMPLE_LOCK_INITIALIZER;
 static int wq_cpend_flags[WQ_MAX_CONSTRAINED * 4];
 static int wq_cpend_n = 0;
@@ -328,11 +329,10 @@ static void wq_spawn(int flags, struct wq_kevent_data* wq_event, int affinity)
 	wq_cap_init();
 	const bool constrained = wq_flags_constrained(flags);
 
-	extern bool darling_x86sim_arm64;
 	for (i = 0; i < affinity; i++)
 	{
 		// Increase the amount of running threads
-		if (constrained && darling_x86sim_arm64 && wq_event == NULL)
+		if (constrained && wq_event == NULL)
 		{
 			libsimple_lock_lock(&wq_cpend_lock);
 			if (wq_cpend_n < (int) (sizeof(wq_cpend_flags) / sizeof(wq_cpend_flags[0])))
