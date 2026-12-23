@@ -1016,11 +1016,11 @@ static int wl_change(uint64_t id, struct kevent_qos_s* ch)
 	if (waiter != NULL)
 	{
 		WLTRACE("  sync wait 0x%llx\n", (unsigned long long) ch->ident);
-		// x86Sim: blocked, a workqueue thread doesn't hold a workqueue slot (workq_kernreturn.c)
-		const int lent = wq_sync_wait_begin();
+		// x86Sim: blocked, a workqueue thread doesn't count as running (workq_kernreturn.c)
+		const int worker = wq_sync_wait_begin();
 		while (!__atomic_load_n(&waiter->woken, __ATOMIC_ACQUIRE))
 			sem_down(&waiter->sem, -1);
-		wq_sync_wait_end(lent);
+		wq_sync_wait_end(worker);
 		libsimple_lock_lock(&wl_lock);
 		waiter->blocked = false;
 		if (waiter->deleted)

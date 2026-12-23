@@ -38,9 +38,9 @@ long sys_workq_kernreturn(int options, void* item, int affinity, int prio);
 int sem_down(int* sem, int timeout);
 void sem_up(int* sem);
 
-// x86Sim: around a workloop sync wait (kevent_qos.c): a workqueue thread's slots are free while it is blocked.
-// begin returns which ones it gave up (WQ_LENT_*, 0 for other threads); end takes these back once it is woken.
+// x86Sim: around a workloop sync wait (kevent_qos.c): a workqueue thread doesn't count as running while it is blocked.
+// begin returns whether it is one, for end once it is woken.
 int wq_sync_wait_begin(void);
-void wq_sync_wait_end(int lent);
+void wq_sync_wait_end(int worker);
 
 #endif // WORKQ_KERNRETURN_H

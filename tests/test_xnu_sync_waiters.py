@@ -637,7 +637,7 @@ class SyncWaiterTests(unittest.TestCase):
                 self.check('pairs', n)
 
     def test_blocks_of_a_global_queue_wait_for_a_serial_queue(self):
-        # 64 waiting workers give up their slots; then come as many as there are constrained slots, 64 or 24
+        # 64 or 24 constrained workers run; with those that wait there can be 64 more
         for kind, limit in (('native', 128), ('translated', 88)):
             for n in (50, 64, 65, 80, 300):
                 with self.subTest(kind=kind, blocks=n):
@@ -645,10 +645,13 @@ class SyncWaiterTests(unittest.TestCase):
                     self.assertIn(f'{min(n, limit)} constrained', out)
 
     def test_blocks_of_many_serial_queues_wait_for_another(self):
-        for kind in ('native', 'translated'):
-            for n in (65, 200, 400):
+        # so many threads there can be in all. The last blocks get one when others end, and so does the block between them
+        for kind, limit in (('native', 576), ('translated', 256)):
+            for n in (65, limit - 1, limit, limit + 1, 1000):
                 with self.subTest(kind=kind, blocks=n):
-                    self.check('serial', n, kind, n)
+                    out = self.check('serial', n, kind, min(n, limit))
+                    if n >= limit:
+                        self.assertRegex(out, f'at most {limit} workers')
 
     def test_the_owner_may_wait_for_one_more_block(self):
         # iOS stops at 64 constrained workers, waiting ones included; here one more still starts

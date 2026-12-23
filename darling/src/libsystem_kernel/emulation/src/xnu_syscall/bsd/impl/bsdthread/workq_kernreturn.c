@@ -34,10 +34,12 @@
 // not start while 64 dispatch_apply workers waited for it (SwiftLint's workers on SourceKitten's `xcrun -find swift`)
 #define WQ_MAX_THREADS	512
 #define WQ_MAX_CONSTRAINED	64
-// x86Sim: how many waiting threads may give up their slot at the same time, see wq_sync_wait_begin
-#define WQ_MAX_LENT	64
-#define WQ_LENT_THREAD	1
-#define WQ_LENT_CONSTRAINED	2
+// x86Sim: these limits are for threads that run. With those that wait in a dispatch_sync there can be this many more
+#define WQ_MAX_WAITING	64
+// x86Sim: the limits of a translated process, see wq_spawn. The last is for all its threads, also those that wait
+#define WQ_MAX_CONSTRAINED_TRANSLATED	24
+#define WQ_MAX_THREADS_TRANSLATED	64
+#define WQ_MAX_ALL_TRANSLATED	256
 extern void wq_dbg_line(const char* what, long a, long b, long c); // x86Sim debug (kevent_qos.c)
 
 #define WQOPS_QUEUE_ADD 1
@@ -77,13 +79,13 @@ extern void wq_dbg_line(const char* what, long a, long b, long c); // x86Sim deb
 
 #define WORKQ_EXIT_THREAD_NKEVENT (-1)
 
-// x86Sim: free slots. Nothing sleeps on any of these four: a request that gets no slot is kept (wq_drain).
+// x86Sim: free slots, for threads that run and for all threads. Nothing sleeps on any of these four: a request that gets
+// no slot is kept (wq_drain).
 static int workq_sem = WQ_MAX_THREADS; // max 512 threads in use
+static int workq_all_sem = WQ_MAX_THREADS + WQ_MAX_WAITING;
 // x86Sim: constrained (not overcommit / kevent / workloop / event manager) threads in use, see wq_spawn
 static int workq_constrained_sem = WQ_MAX_CONSTRAINED;
-// x86Sim: what may still be lent
-static int workq_lend_sem = WQ_MAX_LENT;
-static int workq_lend_constrained_sem = WQ_MAX_LENT;
+static int workq_constrained_all_sem = WQ_MAX_CONSTRAINED + WQ_MAX_WAITING;
 static os_unfair_lock workq_parked_lock = OS_UNFAIR_LOCK_INIT;
 // static int workq_parked_threads = 0; // num spawned, but unused threads
 static int workq_parked[WQ_MAX_THREADS];
@@ -218,11 +220,11 @@ static void wq_cap_init(void)
 	static int capped;
 	if (darling_x86sim_arm64 && !__atomic_exchange_n(&capped, 1, __ATOMIC_ACQ_REL))
 	{
-		__atomic_fetch_sub(&workq_constrained_sem, WQ_MAX_CONSTRAINED - 24, __ATOMIC_ACQ_REL);
-		// and 64 in all (each thread's JIT state is large): the limit they had before the 512
-		__atomic_fetch_sub(&workq_sem, WQ_MAX_THREADS - 64, __ATOMIC_ACQ_REL);
-		// waiting threads don't run: with them it can be WQ_MAX_THREADS again
-		__atomic_fetch_add(&workq_lend_sem, WQ_MAX_THREADS - 64 - WQ_MAX_LENT, __ATOMIC_ACQ_REL);
+		__atomic_fetch_sub(&workq_constrained_sem, WQ_MAX_CONSTRAINED - WQ_MAX_CONSTRAINED_TRANSLATED, __ATOMIC_ACQ_REL);
+		__atomic_fetch_sub(&workq_constrained_all_sem, WQ_MAX_CONSTRAINED - WQ_MAX_CONSTRAINED_TRANSLATED, __ATOMIC_ACQ_REL);
+		// each thread's JIT state is large, also while it waits
+		__atomic_fetch_sub(&workq_sem, WQ_MAX_THREADS - WQ_MAX_THREADS_TRANSLATED, __ATOMIC_ACQ_REL);
+		__atomic_fetch_sub(&workq_all_sem, WQ_MAX_THREADS + WQ_MAX_WAITING - WQ_MAX_ALL_TRANSLATED, __ATOMIC_ACQ_REL);
 	}
 }
 
@@ -237,50 +239,53 @@ static int sem_trydown(int* sem)
 	return 0;
 }
 
+static bool wq_slot_take(int* running, int* all)
+{
+	if (!sem_trydown(all))
+		return false;
+	if (sem_trydown(running))
+		return true;
+	__atomic_add_fetch(all, 1, __ATOMIC_ACQ_REL);
+	return false;
+}
+
+static void wq_slot_give(int* running, int* all)
+{
+	__atomic_add_fetch(running, 1, __ATOMIC_ACQ_REL);
+	__atomic_add_fetch(all, 1, __ATOMIC_ACQ_REL);
+}
+
 static void wq_start_one(int flags, struct wq_kevent_data* wq_event);
 static void wq_drain(void);
 
-// x86Sim: a workqueue thread blocking in a workloop sync wait (dispatch_sync on a queue another thread owns) stops
-// counting against the limits until it is woken. Each such waiter held a slot:
+// x86Sim: a workqueue thread blocking in a workloop sync wait (dispatch_sync on a queue another thread owns) doesn't
+// count as running until it is woken. Each such waiter held a slot:
 // in a no-cache boot (everything translated on first use) BulletinBoard's dataProviderForSectionID: dispatch_sync'd
 // from 50 workers at once, the 64 were gone, and the queue's owner, ending its ownership, needed a thread that
-// could never start (wq_start_one's sem_down): SpringBoard stalled on the Apple logo for good. Woken, the thread takes
-// its slots back without waiting (the count may go below 0 for a while: no new thread starts until enough runs end).
+// could never start: SpringBoard stalled on the Apple logo for good. Woken, the thread runs at once (the count may go
+// below 0 for a while: no new thread starts until enough runs end).
 //
-// Only WQ_MAX_LENT threads at a time give up their slots; later ones keep theirs while they wait. Without a limit an
-// app with 1,000 blocks on a global queue that all wait for one serial queue would get 1,000 threads. XNU doesn't stop
-// earlier than this: there waiting threads count, 64 constrained ones and 512 in all.
+// It still counts as one of all threads. Without that limit an app with 1,000 blocks on a global queue that all wait
+// for one serial queue would get 1,000 threads. XNU doesn't stop earlier than this: there waiting threads count, 64
+// constrained ones and 512 in all.
 int wq_sync_wait_begin(void)
 {
 	if (_pthread_getspecific_direct(__PTK_DARLING_WQ_ENTRY_SP) == 0)
 		return 0; // not a workqueue thread: it holds no slot
-	if (!sem_trydown(&workq_lend_sem))
-		return 0;
-	const uintptr_t run_flags = (uintptr_t) _pthread_getspecific_direct(__PTK_DARLING_WQ_FLAGS);
-	int lent = WQ_LENT_THREAD;
 	__atomic_add_fetch(&workq_sem, 1, __ATOMIC_ACQ_REL);
-	if (wq_flags_constrained(run_flags) && sem_trydown(&workq_lend_constrained_sem))
-	{
-		lent |= WQ_LENT_CONSTRAINED;
+	if (wq_flags_constrained((uintptr_t) _pthread_getspecific_direct(__PTK_DARLING_WQ_FLAGS)))
 		__atomic_add_fetch(&workq_constrained_sem, 1, __ATOMIC_ACQ_REL);
-	}
 	wq_drain(); // requests kept while the slots were taken start now
-	return lent;
+	return 1;
 }
 
-// First the slot, then the right to lend one: the other way round there could be a thread too many
-void wq_sync_wait_end(int lent)
+void wq_sync_wait_end(int worker)
 {
-	if (lent & WQ_LENT_CONSTRAINED)
-	{
+	if (!worker)
+		return;
+	__atomic_sub_fetch(&workq_sem, 1, __ATOMIC_ACQ_REL);
+	if (wq_flags_constrained((uintptr_t) _pthread_getspecific_direct(__PTK_DARLING_WQ_FLAGS)))
 		__atomic_sub_fetch(&workq_constrained_sem, 1, __ATOMIC_ACQ_REL);
-		__atomic_add_fetch(&workq_lend_constrained_sem, 1, __ATOMIC_ACQ_REL);
-	}
-	if (lent & WQ_LENT_THREAD)
-	{
-		__atomic_sub_fetch(&workq_sem, 1, __ATOMIC_ACQ_REL);
-		__atomic_add_fetch(&workq_lend_sem, 1, __ATOMIC_ACQ_REL);
-	}
 }
 
 // x86Sim: what waits for a thread. A request that finds no free slot is kept here, as XNU keeps it, and whoever gives a
@@ -301,7 +306,7 @@ static bool wq_request_take_locked(int* flags, struct wq_kevent_data** wq_event)
 {
 	int i, best = -1;
 
-	if (!sem_trydown(&workq_sem))
+	if (!wq_slot_take(&workq_sem, &workq_all_sem))
 		return false;
 
 	if ((*wq_event = wq_batch_first) != NULL)
@@ -322,9 +327,10 @@ static bool wq_request_take_locked(int* flags, struct wq_kevent_data** wq_event)
 				: (wq_wanted[i].flags & WQ_FLAG_THREAD_PRIO_MASK) > (wq_wanted[best].flags & WQ_FLAG_THREAD_PRIO_MASK)))
 			best = i;
 	}
-	if (best == -1 || (wq_flags_constrained(wq_wanted[best].flags) && !sem_trydown(&workq_constrained_sem)))
+	if (best == -1 || (wq_flags_constrained(wq_wanted[best].flags)
+			&& !wq_slot_take(&workq_constrained_sem, &workq_constrained_all_sem)))
 	{
-		__atomic_add_fetch(&workq_sem, 1, __ATOMIC_ACQ_REL);
+		wq_slot_give(&workq_sem, &workq_all_sem);
 		return false;
 	}
 	*flags = wq_wanted[best].flags;
@@ -564,9 +570,9 @@ long sys_workq_kernreturn(int options, void* item, int affinity, int prio)
 			TAILQ_INSERT_HEAD(&workq_parked_head, &me, entries);
 
 			// Decrease the amount of running threads
-			__atomic_add_fetch(&workq_sem, 1, __ATOMIC_ACQ_REL);
+			wq_slot_give(&workq_sem, &workq_all_sem);
 			if (wq_flags_constrained(run_flags))
-				__atomic_add_fetch(&workq_constrained_sem, 1, __ATOMIC_ACQ_REL);
+				wq_slot_give(&workq_constrained_sem, &workq_constrained_all_sem);
 
 			os_unfair_lock_unlock(&workq_parked_lock);
 			wq_drain();
