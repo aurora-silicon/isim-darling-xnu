@@ -805,6 +805,35 @@ static bool wl_starting(struct wq_kevent_data* data)
 	return n > 0;
 }
 
+// Events that go back before the pending ones, as many as there is room for
+static void wl_put_back_locked(struct workloop* wl, const struct kevent_qos_s* events, int n)
+{
+	if (n > WL_EVENTS - wl->npending)
+		n = WL_EVENTS - wl->npending;
+	memmove(&wl->pending[n], wl->pending, wl->npending * sizeof(struct kevent_qos_s));
+	memmove(wl->pending, events, n * sizeof(struct kevent_qos_s));
+	wl->npending += n;
+}
+
+// No thread could be created for the batch that wl_starting made
+static void wl_not_started(struct wq_kevent_data* data)
+{
+	struct workloop* wl = (struct workloop*) ((char*) data - offsetof(struct workloop, data));
+	// the request comes first; a returned change that failed has EV_ERROR
+	const bool request = data->events[0].filter == EVFILT_WORKLOOP && !(data->events[0].flags & EV_ERROR);
+	int i, n = 0;
+
+	libsimple_lock_lock(&wl_lock);
+	if (request)
+		wl->request_active = true;
+	// a delete since wl_starting did not find its event among the pending ones
+	for (i = request; i < data->nevents; i++)
+		if ((data->events[i].flags & EV_ERROR) || wq_knote_live(&data->events[i]))
+			data->events[n++] = data->events[i];
+	wl_put_back_locked(wl, data->events, n);
+	libsimple_lock_unlock(&wl_lock);
+}
+
 // Called with wl_lock held. Returns true if the caller must request the thread
 // (after unlocking) with wl_request_thread.
 static bool wl_bind_locked(struct workloop* wl)
@@ -818,6 +847,7 @@ static bool wl_bind_locked(struct workloop* wl)
 		.workloop = 1,
 		.capacity = WL_EVENTS + 1,
 		.starting = wl_starting,
+		.not_started = wl_not_started,
 		.returned = wl_returned,
 	};
 	wl->servicing = true;
@@ -910,14 +940,7 @@ static void wl_returned(struct wq_kevent_data* data)
 	// the servicer is never the owner (XNU kqueue_threadreq_bind)
 	if (wl->owner == wl_self())
 		wl->owner = 0;
-	if (nerr > 0)
-	{
-		if (nerr > WL_EVENTS - wl->npending)
-			nerr = WL_EVENTS - wl->npending;
-		memmove(&wl->pending[nerr], wl->pending, wl->npending * sizeof(struct kevent_qos_s));
-		memmove(wl->pending, errors, nerr * sizeof(struct kevent_qos_s));
-		wl->npending += nerr;
-	}
+	wl_put_back_locked(wl, errors, nerr);
 	wl->servicing = false;
 	request = wl_bind_locked(wl);
 	libsimple_lock_unlock(&wl_lock);
@@ -1068,10 +1091,7 @@ static int wl_change(uint64_t id, struct kevent_qos_s* ch)
 	{
 		WLTRACE("  sync wait 0x%llx\n", (unsigned long long) ch->ident);
 		// x86Sim: blocked, a workqueue thread doesn't count as running (workq_kernreturn.c)
-		const int worker = wq_sync_wait_begin();
-		while (!__atomic_load_n(&waiter->woken, __ATOMIC_ACQUIRE))
-			sem_down(&waiter->sem, -1);
-		wq_sync_wait_end(worker);
+		wq_sync_wait(&waiter->sem, &waiter->woken);
 		libsimple_lock_lock(&wl_lock);
 		waiter->blocked = false;
 		if (waiter->deleted)

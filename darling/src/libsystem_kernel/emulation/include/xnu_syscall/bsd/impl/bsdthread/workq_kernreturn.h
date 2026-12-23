@@ -27,6 +27,8 @@ struct wq_kevent_data
 	// x86Sim: if set, called when there is a slot for its thread, not before: it puts the events into the batch. False:
 	// there are none any more, so no thread is needed, and the batch may already be in use again
 	bool (*starting)(struct wq_kevent_data* data);
+	// x86Sim: if set, called when no thread could be created after all: it takes the events back, and starting comes again
+	void (*not_started)(struct wq_kevent_data* data);
 	// x86Sim: if set, called on the returning thread instead of sem_up(&sem)
 	void (*returned)(struct wq_kevent_data* data);
 	// x86Sim: while it waits for a thread (workq_kernreturn.c)
@@ -41,9 +43,8 @@ long sys_workq_kernreturn(int options, void* item, int affinity, int prio);
 int sem_down(int* sem, int timeout);
 void sem_up(int* sem);
 
-// x86Sim: around a workloop sync wait (kevent_qos.c): a workqueue thread doesn't count as running while it is blocked.
-// begin returns whether it is one, for end once it is woken.
-int wq_sync_wait_begin(void);
-void wq_sync_wait_end(int worker);
+// x86Sim: a workloop sync wait (kevent_qos.c): returns when *woken is true, which is set before the semaphore is posted. A
+// workqueue thread doesn't count as running while it is blocked.
+void wq_sync_wait(int* sem, const bool* woken);
 
 #endif // WORKQ_KERNRETURN_H

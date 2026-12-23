@@ -10,6 +10,7 @@ run a small serial queue on them; Darling is not started. Workers start, return,
 and start again through the real workq_kernreturn; what libpthread does in between is
 the harness's.
 """
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import os
 import shutil
@@ -154,7 +155,7 @@ struct wq_kevent_data;
 static void wl_returned(struct wq_kevent_data* data);
 long sys_kevent_id(unsigned long long id, const struct kevent_qos_s* changelist, int nchanges, struct kevent_qos_s* eventlist,
 	int nevents, void* data_out, unsigned long* data_available, unsigned int flags);
-static void start_thread(struct kevent_qos_s* events, int flags, int nevents);
+static void* start_thread(struct kevent_qos_s* events, int flags, int nevents);
 #define __darling_thread_create(stack, size, entry, a, events, flags, nevents, callbacks, b) start_thread(events, flags, nevents)
 static _Noreturn void start_again(struct kevent_qos_s* events, int flags, int nevents);
 #define wqueue_entry_point_asm_jump_entry_stack(self, port, stack, events, flags, nevents) start_again(events, flags, nevents)
@@ -272,7 +273,8 @@ static void* detached(void* (*body)(void*), void* arg)
 
 static int items, item_flags, needed_ran; /* blocks on the global queue */
 static bool need, hold; /* hold: a serial queue's block runs until go_on */
-static int go_on;
+static int go_on, go_item;
+static bool hold_item; /* the same for the global queue's */
 struct start { struct kevent_qos_s* events; int flags, nevents; };
 static __thread struct start run;
 static __thread jmp_buf entry;
@@ -313,6 +315,8 @@ static void* worker_runs(void)
 		for (int turn = 0; (turn == 0 || counts) && (left = __atomic_fetch_sub(&items, 1, __ATOMIC_ACQ_REL)) > 0; turn++) {
 			if (left > 1 && turn == 0)
 				wq_spawn(item_flags, NULL, 1); /* as the root queue asks for one more while blocks are left */
+			if (hold_item)
+				sem_down(&go_item, -1);
 			if (left == 1 && __atomic_load_n(&need, __ATOMIC_ACQUIRE))
 				__atomic_store_n(&needed_ran, 1, __ATOMIC_RELEASE);
 			else if (!sync_on_queue())
@@ -342,12 +346,18 @@ static void* worker(void* arg)
 	return NULL;
 }
 
-static void start_thread(struct kevent_qos_s* events, int flags, int nevents)
+static int no_threads; /* so many can't be created */
+static void* start_thread(struct kevent_qos_s* events, int flags, int nevents)
 {
+	if (__atomic_load_n(&no_threads, __ATOMIC_ACQUIRE) > 0) {
+		__atomic_sub_fetch(&no_threads, 1, __ATOMIC_ACQ_REL);
+		return NULL;
+	}
 	struct start* s = malloc(sizeof(*s));
 	*s = (struct start) { events, flags, nevents };
 	__atomic_add_fetch(&created, 1, __ATOMIC_ACQ_REL);
 	detached(worker, s);
+	return s;
 }
 
 static _Noreturn void start_again(struct kevent_qos_s* events, int flags, int nevents)
@@ -586,6 +596,77 @@ static int sources(const char* where)
 	return done("a batch was not given back", used == 0);
 }
 
+/* No thread can be created for a while: what was asked for runs later, once, and each slot is given back */
+static void* posts(void* queue)
+{
+	post((uintptr_t) queue, 1);
+	return NULL;
+}
+static int shortage(const char* where)
+{
+	if (!strcmp(where, "return")) {
+		/* the worker that makes the request is the only one there ever is: it runs the request itself */
+		__atomic_store_n(&hold, true, __ATOMIC_RELEASE);
+		q_busy = true;
+		for (int i = 0; i < 3; i++)
+			async_on_queue();
+		hand_over();
+		if (!wait_for(&blocks_run, 1))
+			return done("the block did not run", false);
+		__atomic_store_n(&no_threads, 1000000, __ATOMIC_RELEASE);
+		for (int i = 0; i < 3; i++)
+			sem_up(&go_on);
+		return done("the worker did not run the next blocks", wait_for(&blocks_run, 3)
+			&& all_back(WQ_MAX_THREADS, WQ_MAX_CONSTRAINED) && blocks_run == 3);
+	}
+	if (!strcmp(where, "wait")) {
+		/* a worker frees the last slot when it waits for a queue, whose next block needs it */
+		q_busy = true, items = 1, hold_item = true;
+		wq_spawn(WQ_FLAG_THREAD_OVERCOMMIT, NULL, 1);
+		if (!wait_for(&workers, 1) || !every_slot_taken())
+			return done("not every slot is taken", false);
+		async_on_queue();
+		hand_over(); /* the last of every_slot_taken's queues waits for a slot, then this block */
+		__atomic_store_n(&no_threads, 1, __ATOMIC_RELEASE);
+		sem_up(&go_item);
+		if (!wait_for(&blocks_run, WQ_MAX_THREADS))
+			return done("the slot of the waiting worker was not used", false);
+		return done("stalled", every_slot_free() && synced == 1);
+	}
+	no_threads = 2;
+	if (!strcmp(where, "pool")) {
+		q_busy = true, items = 1;
+		wq_spawn(0, NULL, 1);
+		if (!wait_for(&waiting, 1))
+			return done("the block did not run", false);
+		hand_over();
+		return done("slots were not given back", wait_for(&synced, 1) && all_back(WQ_MAX_THREADS, WQ_MAX_CONSTRAINED));
+	}
+	const uint64_t queue = !strcmp(where, "queue") ? QUEUE : 0;
+	if (queue) {
+		change(queue, 0, EV_ADD | EV_ENABLE, NOTE_WL_THREAD_REQUEST);
+		if (!wait_for(&blocks_run, 1) || !all_back(WQ_MAX_THREADS, WQ_MAX_CONSTRAINED) || blocks_run != 1)
+			return done("the queue's block did not run once", false);
+	} else {
+		post(queue, 2);
+		if (!wait_for(&seen[2], 1) || !all_back(WQ_MAX_THREADS, WQ_MAX_CONSTRAINED) || seen[2] != 1)
+			return done("the event was not delivered once", false);
+	}
+	/* and a source that is deleted meanwhile */
+	idle_seconds = 0;
+	post(queue, 3);
+	if (!wait_for(&seen[3], 1) || !wait_for(&ended, created))
+		return done("idle workers did not end", false);
+	no_threads = 1;
+	detached(posts, (void*) (uintptr_t) queue);
+	if (!wait_for(&no_threads, 0))
+		return done("no thread was asked for", false);
+	usleep(100000);
+	delete_source(queue, 1);
+	usleep(1200000);
+	return done("a worker got the event of a deleted source", !seen[1] && all_back(WQ_MAX_THREADS, WQ_MAX_CONSTRAINED));
+}
+
 /* A thread owns a serial queue (dispatch_sync without waiting): no worker may run it until that thread ends it */
 static int owned_change(uint32_t fflags, uint64_t value)
 {
@@ -736,6 +817,8 @@ int main(int argc, char** argv)
 		return cancels(n);
 	if (!strcmp(what, "sources"))
 		return sources(argv[4]);
+	if (!strcmp(what, "shortage"))
+		return shortage(argv[4]);
 	if (!strcmp(what, "owner"))
 		return owner(n);
 	one_asks = argc > 5 && !strcmp(argv[5], "one");
@@ -829,6 +912,14 @@ class SyncWaiterTests(unittest.TestCase):
         for where in ('queue', 'no queue'):
             with self.subTest(events=where):
                 self.check('sources', 0, 'native', where)
+
+    def test_a_thread_that_cannot_be_created_is_tried_again(self):
+        cases = ('queue', 'no queue', 'pool', 'return', 'wait')
+        with ThreadPoolExecutor() as pool: # they mostly sleep
+            runs = [pool.submit(self.check, 'shortage', 0, 'native', where) for where in cases]
+        for where, run in zip(cases, runs):
+            with self.subTest(request=where):
+                run.result()
 
     def test_no_worker_runs_a_queue_that_a_thread_owns(self):
         for late in (0, 1):

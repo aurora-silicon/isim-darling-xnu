@@ -255,8 +255,9 @@ static void wq_slot_give(int* running, int* all)
 	__atomic_add_fetch(all, 1, __ATOMIC_ACQ_REL);
 }
 
-static void wq_start_one(int flags, struct wq_kevent_data* wq_event);
-static void wq_drain(void);
+static bool wq_start_one(int flags, struct wq_kevent_data* wq_event);
+static void wq_request(int flags, struct wq_kevent_data* wq_event, int affinity);
+static bool wq_drain(void);
 static void wq_mgr_release(void);
 
 // x86Sim: a workqueue thread blocking in a workloop sync wait (dispatch_sync on a queue another thread owns) doesn't
@@ -269,23 +270,21 @@ static void wq_mgr_release(void);
 // It still counts as one of all threads. Without that limit an app with 1,000 blocks on a global queue that all wait
 // for one serial queue would get 1,000 threads. XNU doesn't stop earlier than this: there waiting threads count, 64
 // constrained ones and 512 in all.
-int wq_sync_wait_begin(void)
+void wq_sync_wait(int* sem, const bool* woken)
 {
-	if (_pthread_getspecific_direct(__PTK_DARLING_WQ_ENTRY_SP) == 0)
-		return 0; // not a workqueue thread: it holds no slot
-	__atomic_add_fetch(&workq_sem, 1, __ATOMIC_ACQ_REL);
-	if (wq_flags_constrained((uintptr_t) _pthread_getspecific_direct(__PTK_DARLING_WQ_FLAGS)))
-		__atomic_add_fetch(&workq_constrained_sem, 1, __ATOMIC_ACQ_REL);
-	wq_drain(); // requests kept while the slots were taken start now
-	return 1;
-}
+	const bool worker = _pthread_getspecific_direct(__PTK_DARLING_WQ_ENTRY_SP) != 0; // others hold no slot
+	const bool constrained = worker && wq_flags_constrained((uintptr_t) _pthread_getspecific_direct(__PTK_DARLING_WQ_FLAGS));
 
-void wq_sync_wait_end(int worker)
-{
-	if (!worker)
-		return;
-	__atomic_sub_fetch(&workq_sem, 1, __ATOMIC_ACQ_REL);
-	if (wq_flags_constrained((uintptr_t) _pthread_getspecific_direct(__PTK_DARLING_WQ_FLAGS)))
+	if (worker)
+		__atomic_add_fetch(&workq_sem, 1, __ATOMIC_ACQ_REL);
+	if (constrained)
+		__atomic_add_fetch(&workq_constrained_sem, 1, __ATOMIC_ACQ_REL);
+	// requests kept while the slots were taken start now; without a thread for one there is another try each second
+	while (!__atomic_load_n(woken, __ATOMIC_ACQUIRE))
+		sem_down(sem, !worker || wq_drain() ? -1 : 1);
+	if (worker)
+		__atomic_sub_fetch(&workq_sem, 1, __ATOMIC_ACQ_REL);
+	if (constrained)
 		__atomic_sub_fetch(&workq_constrained_sem, 1, __ATOMIC_ACQ_REL);
 }
 
@@ -339,8 +338,24 @@ static bool wq_request_take_locked(int* flags, struct wq_kevent_data** wq_event)
 	return true;
 }
 
-// To be called after a request is kept and after a slot is given back
-static void wq_drain(void)
+// No memory for a thread, or the process may not have more: the request and its slots go back
+static void wq_not_started(int flags, struct wq_kevent_data* wq_event)
+{
+	if (wq_event != NULL)
+	{
+		wq_event_inflight_take(wq_event->events);
+		if (wq_event->not_started != NULL)
+			wq_event->not_started(wq_event);
+	}
+	wq_request(flags, wq_event, 1);
+	if (wq_flags_constrained(flags))
+		wq_slot_give(&workq_constrained_sem, &workq_constrained_all_sem);
+	wq_slot_give(&workq_sem, &workq_all_sem);
+}
+
+// To be called after a request is kept and after a slot is given back. False: a request that could start is still kept,
+// because no thread could be created
+static bool wq_drain(void)
 {
 	for (;;)
 	{
@@ -352,7 +367,7 @@ static void wq_drain(void)
 		start = wq_request_take_locked(&flags, &wq_event);
 		libsimple_lock_unlock(&wq_request_lock);
 		if (!start)
-			return;
+			return true;
 		if (wq_event != NULL)
 		{
 			// Only now the batch gets its events. While it waited, the source of one can have been cancelled and freed
@@ -365,7 +380,11 @@ static void wq_drain(void)
 			}
 			wq_event_inflight_add(wq_event);
 		}
-		wq_start_one(flags, wq_event);
+		if (!wq_start_one(flags, wq_event))
+		{
+			wq_not_started(flags, wq_event);
+			return false;
+		}
 	}
 }
 
@@ -404,12 +423,16 @@ static void wq_request(int flags, struct wq_kevent_data* wq_event, int affinity)
 // x86Sim: wake a parked workqueue thread (or create one) per requested thread
 static void wq_spawn(int flags, struct wq_kevent_data* wq_event, int affinity)
 {
+	static int never;
 	wq_request(flags, wq_event, affinity);
-	wq_drain();
+	// Without a thread for it, libdispatch waits a second where it creates its threads itself, and tries again. A worker
+	// goes on: at the latest when it returns, it can run the request itself.
+	while (!wq_drain() && _pthread_getspecific_direct(__PTK_DARLING_WQ_ENTRY_SP) == 0)
+		sem_down(&never, 1);
 }
 
-// The caller has taken the slots
-static void wq_start_one(int flags, struct wq_kevent_data* wq_event)
+// The caller has taken the slots. False: no thread could be created
+static bool wq_start_one(int flags, struct wq_kevent_data* wq_event)
 {
 	{
 		if (flags & WQ_FLAG_THREAD_EVENT_MANAGER)
@@ -436,22 +459,16 @@ static void wq_start_one(int flags, struct wq_kevent_data* wq_event)
 			sem_up(&thread->sem);
 			os_unfair_lock_unlock(&workq_parked_lock);
 
-			return;
+			return true;
 		}
 
 		os_unfair_lock_unlock(&workq_parked_lock);
 
 		// __simple_printf("Spawning a new thread, nevents=%d\n", (wq_event != NULL) ? wq_event->nevents : -1);
-		__darling_thread_create(512*1024, pthread_obj_size, wqueue_entry_point_wrapper, 0,
+		return __darling_thread_create(512*1024, pthread_obj_size, wqueue_entry_point_wrapper, 0,
 				(wq_event != NULL) ? wq_event->events : NULL, flags,
 				(wq_event != NULL) ? wq_event->nevents : 0,
-				&callbacks, NULL);
-
-		/*if (ret < 0)
-		{
-			__simple_printf("Failed to spawn a new thread, err %d\n", -ret);
-			return ret;
-		}*/
+				&callbacks, NULL) != NULL;
 	}
 }
 
@@ -594,7 +611,7 @@ long sys_workq_kernreturn(int options, void* item, int affinity, int prio)
 				wq_slot_give(&workq_constrained_sem, &workq_constrained_all_sem);
 
 			os_unfair_lock_unlock(&workq_parked_lock);
-			wq_drain();
+			wq_drain(); // false: then this thread is not parked any more, but has a run itself
 
 			// Wait until someone calls WQOPS_QUEUE_REQTHREADS
 			// and wakes us up
