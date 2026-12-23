@@ -195,6 +195,7 @@ struct wq_knote_qos
 	uint64_t udata;
 	int16_t filter; // 0: a free place
 	bool last; // x86Sim: its delete was deferred (wq_mark_last)
+	uint8_t over; // x86Sim: 1: a worker has the event that says it is gone, and nobody will delete it; 2: for a while
 	uint32_t qos;
 	// workloop the knote was registered on with kevent_id (0: the workq kqueue)
 	uint64_t workloop;
@@ -280,7 +281,7 @@ static void wq_qos_link_locked(struct wq_knote_qos* e)
 	*head = (uint32_t) (e - wq_qos_table) + 1;
 }
 
-static bool wq_qos_grow_locked(void)
+static void wq_qos_grow_locked(void)
 {
 	const uint32_t size = wq_qos_size * 2;
 	struct wq_knote_qos* old = wq_qos_table;
@@ -289,31 +290,16 @@ static bool wq_qos_grow_locked(void)
 	uint32_t i;
 
 	if ((uintptr_t) table >= (uintptr_t) -4095)
-		return false;
+		return;
 	memcpy(table, old, wq_qos_top * sizeof(*table));
 	wq_qos_table = table;
 	wq_qos_heads = (uint32_t*) &table[size];
 	wq_qos_size = size;
-	for (i = 0; i < wq_qos_top; i++) // (it grows only when no place is free)
-		wq_qos_link_locked(&table[i]);
+	for (i = 0; i < wq_qos_top; i++)
+		if (table[i].filter != 0)
+			wq_qos_link_locked(&table[i]);
 	if (old != wq_qos_first)
 		sys_munmap(old, size / 2 * (sizeof(*table) + sizeof(*wq_qos_heads)));
-	return true;
-}
-
-static struct wq_knote_qos* wq_qos_new_locked(void)
-{
-	struct wq_knote_qos* e;
-
-	if (wq_qos_free != 0)
-	{
-		e = &wq_qos_table[wq_qos_free - 1];
-		wq_qos_free = e->next;
-		return e;
-	}
-	if (wq_qos_top == wq_qos_size && !wq_qos_grow_locked())
-		return NULL;
-	return &wq_qos_table[wq_qos_top++];
 }
 
 static void wq_qos_free_locked(struct wq_knote_qos* e)
@@ -326,8 +312,43 @@ static void wq_qos_free_locked(struct wq_knote_qos* e)
 	*at = e->next;
 	__atomic_fetch_sub(&wq_qos_files, wq_is_file(e->filter), __ATOMIC_RELAXED);
 	e->filter = 0;
+	e->over = 0;
 	e->next = wq_qos_free;
 	wq_qos_free = n;
+}
+
+// Frees the sources that ended with an event before the last time this was asked for: a worker that has just been given
+// the event may still turn out not to start. How many there were
+static uint32_t wq_qos_sweep_locked(void)
+{
+	uint32_t i, n = 0;
+
+	for (i = 0; i < wq_qos_top; i++)
+	{
+		if (wq_qos_table[i].over == 2)
+		{
+			wq_qos_free_locked(&wq_qos_table[i]);
+			n++;
+		}
+		else if (wq_qos_table[i].over == 1)
+			wq_qos_table[i].over = 2;
+	}
+	return n;
+}
+
+static struct wq_knote_qos* wq_qos_new_locked(void)
+{
+	struct wq_knote_qos* e;
+
+	if (wq_qos_free == 0 && wq_qos_top == wq_qos_size && wq_qos_sweep_locked() < wq_qos_size / 4)
+		wq_qos_grow_locked(); // without memory the places that are free now have to do
+	if (wq_qos_free != 0)
+	{
+		e = &wq_qos_table[wq_qos_free - 1];
+		wq_qos_free = e->next;
+		return e;
+	}
+	return wq_qos_top < wq_qos_size ? &wq_qos_table[wq_qos_top++] : NULL;
 }
 
 enum wq_qos_change { WQ_QOS_THERE, WQ_QOS_MADE, WQ_QOS_NO_MEMORY };
@@ -353,6 +374,7 @@ static enum wq_qos_change wq_qos_record(const struct kevent_qos_s* ch, uint64_t 
 				e->workloop = workloop;
 			e->kq_ident = wl_kq_ident(workloop, ch);
 			e->last = false;
+			e->over = 0;
 		}
 	}
 	else if (ch->flags & EV_ADD)
@@ -478,8 +500,14 @@ static void wq_mark_last(struct kevent_qos_s* events, int n)
 		if (events[i].flags & EV_ERROR) // a change that failed, not an event
 			continue;
 		e = wq_qos_find_locked(events[i].ident, events[i].filter, events[i].udata);
-		if (e != NULL && e->last && e->udata == events[i].udata)
+		if (e == NULL || e->udata != events[i].udata)
+			continue;
+		if (e->last)
 			events[i].flags |= EV_DISPATCH | EV_UDATA_SPECIFIC | EV_ONESHOT;
+		// a deferred delete that ended without an event of its own: libkqueue has no knote any more, and libdispatch doesn't
+		// delete the source. It stays live until its place is needed (wq_qos_sweep_locked).
+		if (events[i].flags & EV_DELETE)
+			e->over = 1;
 	}
 	libsimple_lock_unlock(&wq_qos_lock);
 }

@@ -375,13 +375,50 @@ static int worker(int asks)
 	return failed;
 }
 
+/* A deferred delete can end with an event that says so (EV_DELETE). Nobody deletes such a source, and its place is free again */
+static int ended(int unused)
+{
+	const uint32_t size = wq_qos_size;
+	struct kevent_qos_s keeps[100], ev;
+
+	for (int i = 0; i < 100; i++)
+		expect("add", say(keeps[i] = source(EVFILT_MACHPORT, 0x3 + 0x100 * i, 0x100), EV_ADD | EV_ENABLE, 0), 0);
+	for (int i = 0; i < 5000 && !failed; i++) {
+		ev = source(EVFILT_MACHPORT, 0x100003 + 0x100 * i, 0x1000 + 16 * i);
+		expect("add", say(ev, EV_ADD | EV_ENABLE, 0), 0);
+		expect("delete", say(ev, EV_DELETE, EINPROGRESS), EINPROGRESS);
+		expect("the late enable", say(ev, EV_ENABLE, 0), 0);
+		if (i % 10 == 0) { /* its owner was faster: the event is for nobody */
+			struct kevent_qos_s last = ev;
+			last.flags |= EV_ONESHOT | EV_DELETE;
+			wq_deliver(&last, 1, 0);
+			expect("delete", say(ev, EV_DELETE, ENOENT), ENOENT);
+			expect("events of a deleted source", batch(), 0);
+			continue;
+		}
+		ev.flags |= EV_ONESHOT | EV_DELETE;
+		wq_deliver(&ev, 1, 0);
+		expect("a worker's events", batch(), 1);
+		expect("and when the worker didn't start", batch(), 1);
+		if (failed)
+			break;
+		expect("the event's flags", asked->events[0].flags, SOURCE | EV_ONESHOT | EV_DELETE);
+		asked->nevents = 0;
+		asked->returned(asked);
+	}
+	expect("the table's size", wq_qos_size, 2 * size);
+	for (int i = 0; i < 100; i++)
+		expect("another source is live", wq_knote_live(&keeps[i]), 1);
+	return failed;
+}
+
 int main(int argc, char** argv)
 {
 	const int deletion = atoi(argv[1]);
 	struct kevent_qos_s event = knote(0);
 
 	if (argc > 2) {
-		static const struct { const char* name; int (*run)(int); } parts[] = { { "outside", outside }, { "refused", refused }, { "many", many }, { "closed", closed }, { "worker", worker } };
+		static const struct { const char* name; int (*run)(int); } parts[] = { { "outside", outside }, { "refused", refused }, { "many", many }, { "closed", closed }, { "worker", worker }, { "ended", ended } };
 		for (unsigned i = 0; i < sizeof(parts) / sizeof(parts[0]); i++)
 			if (!strcmp(argv[2], parts[i].name))
 				return parts[i].run(deletion);
@@ -466,6 +503,9 @@ class DeferredDelete(unittest.TestCase):
 
     def test_the_last_event_of_a_worker_that_asks(self):
         self.check(1, 'worker')
+
+    def test_a_source_that_ends_with_an_event(self):
+        self.check(0, 'ended')
 
 
 if __name__ == '__main__':
