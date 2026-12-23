@@ -321,7 +321,9 @@ static bool wq_knote_live(const struct kevent_qos_s* ev)
  * x86Sim: a delete that gets EINPROGRESS is deferred, and the knote ends with the event that is on its way: that event
  * says EV_ONESHOT, as XNU's last one does. Only then does libdispatch ask for the delete again once it has the event of
  * a canceled Mach channel. libkqueue marks an event that it still has. One that waits for a worker by then is marked
- * here, when the worker gets it. Not EV_DELETE: the knote is still there until its owner's delete.
+ * here, when the worker gets it. Not EV_DELETE: the knote is still there until its owner's delete. If the event is that
+ * its port has vanished, it doesn't say so any more: in XNU the delete wins, too, and libdispatch ends the program when a
+ * canceled Mach channel gets EV_VANISHED.
  */
 static void wq_delete_deferred(const struct kevent_qos_s* ch)
 {
@@ -346,7 +348,7 @@ static void wq_mark_last(struct kevent_qos_s* events, int n)
 			continue;
 		e = wq_qos_find_locked(events[i].ident, events[i].filter, events[i].udata);
 		if (e != NULL && e->last && e->udata == events[i].udata)
-			events[i].flags |= EV_DISPATCH | EV_UDATA_SPECIFIC | EV_ONESHOT;
+			events[i].flags = (events[i].flags & ~EV_VANISHED) | EV_DISPATCH | EV_UDATA_SPECIFIC | EV_ONESHOT;
 	}
 	libsimple_lock_unlock(&wq_qos_lock);
 }
@@ -374,8 +376,11 @@ static uint32_t wq_qos_lookup(struct kevent_qos_s* ev, uint64_t* workloop)
  * kqueue has handed it over by then and defers the delete. In XNU nobody has the event yet, and it goes with the knote.
  * Delivered, it ends the program: libdispatch takes it for a port that was destroyed under a Mach channel in use. So it
  * is taken back, and the delete is finished. It carries nothing that could get lost. Once a worker has it, the delete
- * stays deferred, as in XNU. (So it does in the short time in which the manager thread has the event and has not queued
- * it yet.)
+ * stays deferred, as in XNU.
+ *
+ * The delete also stays deferred while the manager thread has the event and has not queued it yet. For a source or a
+ * channel's receive right that is fine, it gets an event without EV_VANISHED (wq_mark_last). What libdispatch has
+ * for a reply or for its notification port can't take any event without a message, and the program still ends.
  */
 static bool wq_take_vanished(const struct kevent_qos_s* ch);
 
@@ -439,11 +444,10 @@ static int wq_apply_changes(const struct kevent_qos_s* changelist, int nchanges,
 		{
 			if (rc[i].data != EINPROGRESS)
 				continue;
+			// first the mark, then the search: an event that is queued after the search finds the mark
+			wq_delete_deferred(&changelist[i]);
 			if (!wq_take_vanished(&changelist[i]))
-			{
-				wq_delete_deferred(&changelist[i]);
 				continue;
-			}
 			wq_end_vanished(&ch64[i], &rc[i]);
 		}
 		wq_qos_record(&changelist[i], workloop);

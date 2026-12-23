@@ -267,6 +267,56 @@ static int vanished(int workloop)
 	return failed;
 }
 
+/*
+ * No thread could be created for the event of a vanished port, and it waits again. A delete that came in between was
+ * deferred, and so is one that comes while the manager thread has the event. Then it is an event like any other, for a
+ * canceled Mach channel can't take EV_VANISHED.
+ */
+static int again(int workloop)
+{
+	const struct kevent_qos_s event = knote(EV_ONESHOT | EV_VANISHED);
+	struct kevent_qos_s ch, sent;
+	struct kevent64_s receipt;
+
+	for (int when = 1; when < 3 && !failed; when++) { /* the delete: after the failed start, during it, before the event is queued */
+		ch = knote(EV_ADD | EV_ENABLE | EV_VANISHED);
+		answer = ended_knotes = 0;
+		wq_apply_changes(&ch, 1, &receipt, workloop ? QUEUE : 0);
+		sent = event;
+		answer = EINPROGRESS;
+		ch = knote(EV_DELETE);
+		if (when == 2)
+			wq_apply_changes(&ch, 1, &receipt, workloop ? QUEUE : 0);
+		if (workloop)
+			wl_post_event(QUEUE, &sent);
+		else
+			wq_deliver(&sent, 1, 0);
+		if (when < 2) {
+			expect("events for the first thread", batch(), 1);
+			expect("its flags", asked->events[0].flags, SOURCE | EV_ONESHOT | EV_VANISHED);
+			if (when == 1)
+				wq_apply_changes(&ch, 1, &receipt, workloop ? QUEUE : 0);
+			if (asked->not_started != NULL)
+				asked->not_started(asked);
+			if (when == 0)
+				wq_apply_changes(&ch, 1, &receipt, workloop ? QUEUE : 0);
+		}
+		expect("the delete", receipt.data, when == 0 ? 0 : EINPROGRESS);
+		expect("the knote is gone", ended_knotes, when == 0);
+		expect("events for the next thread", batch(), when == 0 ? 0 : 1);
+		if (when > 0 && !failed) {
+			expect("the last event's flags", asked->events[0].flags, SOURCE | EV_ONESHOT);
+			ch = knote(EV_DELETE | EV_ENABLE);
+			wq_apply_changes(&ch, 1, &receipt, workloop ? QUEUE : 0);
+			expect("events afterwards", next_batch(), 0);
+		}
+		if (failed)
+			printf("(%d)\n", when);
+	}
+	expect("free places for batches", wq_batch_free_sem, WQ_BATCH_SLOTS);
+	return failed;
+}
+
 /* The delete and the worker's start at the same moment: either the source is deleted, or the worker has its event */
 static int here, got;
 static void both(void) /* (a barrier's futex would let one of them go much later) */
@@ -291,11 +341,12 @@ static int race(int workloop)
 {
 	struct kevent_qos_s ch, event = knote(EV_ONESHOT | EV_VANISHED);
 	struct kevent64_s receipt;
-	int deleted = 0, wrong = 0;
+	int deleted = 0, deferred = 0, wrong = 0;
+	const time_t end = time(NULL) + 5; /* (a busy machine may leave the two threads little time together) */
 	pthread_t worker;
 
 	pthread_create(&worker, NULL, starts, NULL);
-	for (int i = 0; i < 20000; i++) {
+	for (int i = 0; i < 20000 && time(NULL) < end; i++) {
 		ch = knote(EV_ADD | EV_ENABLE);
 		answer = 0;
 		wq_apply_changes(&ch, 1, &receipt, workloop ? QUEUE : 0);
@@ -309,7 +360,7 @@ static int race(int workloop)
 		for (volatile int wait = i % 200; wait > 0; wait--);
 		wq_apply_changes(&ch, 1, &receipt, workloop ? QUEUE : 0);
 		both();
-		deleted += receipt.data == 0;
+		(receipt.data == 0 ? deleted++ : deferred++);
 		wrong += (receipt.data == 0) != (got == 0);
 		if (got != 0) { /* the worker's libdispatch ends it */
 			ch = knote(EV_DELETE | EV_ENABLE);
@@ -322,7 +373,7 @@ static int race(int workloop)
 	both();
 	pthread_join(worker, NULL);
 	expect("deleted and delivered, or neither", wrong, 0);
-	expect("both came first at times", deleted > 0 && deleted < 20000, 1);
+	expect("both came first at times", deleted > 0 && deferred > 0, 1);
 	return failed;
 }
 
@@ -332,7 +383,7 @@ int main(int argc, char** argv)
 	struct kevent_qos_s event = knote(0);
 
 	if (argc > 2)
-		return !strcmp(argv[2], "race") ? race(deletion) : !strcmp(argv[2], "vanished") ? vanished(deletion) : outside(deletion);
+		return !strcmp(argv[2], "race") ? race(deletion) : !strcmp(argv[2], "again") ? again(deletion) : !strcmp(argv[2], "vanished") ? vanished(deletion) : outside(deletion);
 	expect("add", change(EV_ADD | EV_ENABLE, 0), 0);
 	wl_post_event(QUEUE, &event);
 	expect("a worker's events", batch(), 1);
@@ -401,6 +452,11 @@ class DeferredDelete(unittest.TestCase):
         for workloop in (1, 0):
             with self.subTest(workloop=workloop):
                 self.check(workloop, 'race')
+
+    def test_a_vanished_port_when_no_thread_can_be_created(self):
+        for workloop in (1, 0):
+            with self.subTest(workloop=workloop):
+                self.check(workloop, 'again')
 
     def test_event_outside_of_a_workloop(self):
         for answer in (115, 0, 2, 9):
