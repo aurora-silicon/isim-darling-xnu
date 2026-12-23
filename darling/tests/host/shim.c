@@ -17,6 +17,7 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/un.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -94,6 +95,20 @@ int __simple_snprintf(char* buffer, size_t size, const char* format, ...)
 
 // bsdthread/pthread_canceled: never canceled
 long sys_pthread_canceled(int action) { (void) action; return -EINVAL; }
+
+int pthread_testcancel_presyscall(void) { return 0; }
+long pthread_cancelable_syscall_restart(long a1, long a2, long a3, long a4, long a5, long a6, int nr)
+{
+	return linux_syscall(a1, a2, a3, a4, a5, a6, nr);
+}
+
+// the network helpers' tables (socktables.h) and the kind of a socket: a test has no routing socket, no held errors, no
+// SO_NOSIGPIPE, and may block
+volatile int route_socket_count;
+int route_socket_writev(int fd, const void* iov, int count, int addressed, int count_errno, long* result) { return 0; }
+long socket_error_send(int fd, long ret) { return ret; }
+long socket_send_done(int fd, long ret, int msg_nosignal, int linux_raised) { return ret; }
+int sockextra_unix_dgram(int fd) { return 0; }
 
 // route.h (sysctl_net.c's NET_RT_DUMP): not under test
 int route_dump(int af, void* old, unsigned long* oldlen) { (void) af; (void) old; (void) oldlen; return -ENOSYS; }
@@ -258,3 +273,32 @@ int host_bind(int fd, const void* addr, int len) { return bind(fd, addr, len) ? 
 int host_connect(int fd, const void* addr, int len) { return connect(fd, addr, len) ? -errno : 0; }
 int host_listen(int fd) { return listen(fd, 1); }
 int host_getsockname(int fd, void* addr, int* len) { return getsockname(fd, addr, (socklen_t*) len); }
+
+// a datagram socket, bound to that path if there is one
+int host_dgram(const char* path)
+{
+	struct sockaddr_un a = { .sun_family = AF_UNIX };
+	int s = socket(AF_UNIX, SOCK_DGRAM, 0);
+	if (path) {
+		snprintf(a.sun_path, sizeof(a.sun_path), "%s", path);
+		if (bind(s, (void*) &a, sizeof(a)))
+			return -1;
+	}
+	return s;
+}
+
+// the size of the next datagram; -1 if there is none
+int host_got(int fd)
+{
+	char b[8];
+	return recv(fd, b, sizeof(b), MSG_DONTWAIT);
+}
+
+int host_pair(int* a, int* b)
+{
+	int s[2];
+	int ret = socketpair(AF_UNIX, SOCK_DGRAM, 0, s);
+	*a = s[0];
+	*b = s[1];
+	return ret;
+}

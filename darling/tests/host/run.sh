@@ -102,7 +102,11 @@ build_unix_long_path() {
 	darling_cc "$out/unix-long-path.o" "$here/unix-long-path.c" &&
 	darling_cc "$out/duct.o" "$src/xnu_syscall/bsd/helper/network/duct.c" &&
 	darling_cc "$out/duct-values.o" "$src/conversion/network/duct.c" &&
-	$CC -o "$out/unix-long-path" "$out/unix-long-path.o" "$out/duct.o" "$out/duct-values.o" "$out/errno.o" "$out/shim.o"
+	darling_cc "$out/sendmsg.o" "$src/xnu_syscall/bsd/impl/network/sendmsg.c" &&
+	darling_cc "$out/sockopt-values.o" "$src/conversion/network/getsockopt.c" &&
+	darling_cc "$out/cmsg-values.o" "$src/conversion/network/recvmsg.c" &&
+	$CC -o "$out/unix-long-path" "$out/unix-long-path.o" "$out/duct.o" "$out/duct-values.o" "$out/sendmsg.o" \
+		"$out/sockopt-values.o" "$out/cmsg-values.o" "$out/errno.o" "$out/shim.o"
 }
 
 $CC -g -O1 -c "$here/shim.c" -o "$out/shim.o" || exit 2

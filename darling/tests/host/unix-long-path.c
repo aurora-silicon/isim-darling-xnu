@@ -1,9 +1,11 @@
 // duct.c on Linux: a socket whose path is too long for Linux goes through a short alias of its directory, in a folder
 // of /tmp that belongs to this user alone. The test has a /tmp of its own (host_private_tmp) and real sockets. The
-// phone's prefix is stood in for by shim_prefix, which vchroot_expand() puts in front of a path.
+// phone's prefix is stood in for by shim_prefix, which vchroot_expand() puts in front of a path. sendmsg.c's own
+// addresses are here too: they go the same way.
 #include <sys/errno.h>
 #include <sys/socket.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/network/duct.h>
+#include <darling/emulation/xnu_syscall/bsd/impl/network/sendmsg.h>
 #include "check.h"
 
 int host_private_tmp(void);
@@ -20,6 +22,9 @@ int host_bind(int fd, const void* addr, int len);
 int host_connect(int fd, const void* addr, int len);
 int host_listen(int fd);
 int host_getsockname(int fd, void* addr, int* len);
+int host_dgram(const char* path);
+int host_got(int fd);
+int host_pair(int* a, int* b);
 extern const char* shim_prefix;
 extern int fake_euid;
 extern const char* shim_faster;
@@ -88,6 +93,58 @@ static void works(const char* what, const char* folder)
 	host_remove(PREFIX DIR NAME);
 }
 
+// one byte sent with sendmsg() to the program's address of `path`; without a path, to `name` (may be NULL) of that length
+static int message(int fd, const char* path, const void* name, int namelen)
+{
+	struct sockaddr_fixup to;
+	struct iovec v = { "x", 1 };
+	struct bsd_msghdr m;
+	memset(&m, 0, sizeof(m));
+	if (path) {
+		memset(&to, 0, sizeof(to));
+		to.bsd_family = PF_LOCAL;
+		strcpy(to.bsd_sun_path, path);
+		name = &to;
+		namelen = to.bsd_length = 2 + strlen(path) + 1;
+	}
+	m.msg_name = (void*) name;
+	m.msg_namelen = namelen;
+	m.msg_iov = &v;
+	m.msg_iovlen = 1;
+	return sys_sendmsg_nocancel(fd, &m, 0);
+}
+
+static void sendmsg_goes_where_sendto_does(void)
+{
+	static char big[600] = { 0, PF_LOCAL };
+	struct sockaddr_fixup a;
+	int ret, s = host_dgram(0), p, q, own, far, len;
+	host_dir(PREFIX "/tmp", 01777);
+	own = host_dgram(PREFIX "/tmp/x");
+	int theirs = host_dgram("/tmp/x");
+	ret = message(s, "/tmp/x", 0, 0);
+	CHECK(ret == 1 && host_got(own) == 1, "sendmsg to /tmp/x reaches the phone's /tmp/x (%d)", ret);
+	CHECK(host_got(theirs) == -1, "and not the host's");
+	ret = message(s, "/tmp/y", 0, 0);
+	CHECK(ret == -ENOENT, "sendmsg to a socket that isn't there says so (%d)", ret);
+
+	len = convert(DIR NAME, &a);
+	far = host_dgram(0);
+	host_bind(far, &a, len);
+	ret = message(s, DIR NAME, 0, 0);
+	CHECK(ret == 1 && host_got(far) == 1, "sendmsg reaches a socket with a long path (%d)", ret);
+
+	host_pair(&p, &q);
+	ret = message(p, 0, 0, 0);
+	CHECK(ret == 1 && host_got(q) == 1, "sendmsg without an address on a connected socket (%d)", ret);
+	ret = message(p, 0, 0, 16);
+	CHECK(ret == 1 && host_got(q) == 1, "the same with a length left over (%d)", ret);
+	ret = message(s, 0, big, sizeof(big));
+	CHECK(ret == -EINVAL, "an address of 600 bytes is refused (%d)", ret);
+	host_remove(PREFIX DIR NAME);
+	host_remove("/tmp/x");
+}
+
 int main(void)
 {
 	struct sockaddr_fixup a, b;
@@ -104,6 +161,9 @@ int main(void)
 	len = convert("/var/run/short", &a);
 	CHECK(len > 0 && strcmp(a.sun_path, PREFIX "/var/run/short") == 0, "a short path stays as it is");
 	CHECK(host_mode(FOLDER(0)) < 0, "and makes no folder");
+
+	sendmsg_goes_where_sendto_does();
+	host_remove(FOLDER(0));
 
 	// the folder all users shared: whoever has it, and whatever is in it, nothing goes there
 	host_dir(OLD, 01777);
@@ -165,6 +225,8 @@ int main(void)
 	len = convert(DIR NAME, &a);
 	CHECK(len == -ENAMETOOLONG, "no folder to be had: an error, not a cut path (%d)", len);
 	CHECK(convert("/var/run/short", &a) > 0, "and a short path still works");
+	len = message(host_dgram(0), DIR NAME, 0, 0);
+	CHECK(len == -ENAMETOOLONG, "sendmsg says it, too (%d)", len);
 	CHECK(host_entries("/tmp/elsewhere") == 0 && host_entries(OLD) == 0, "nothing was made anywhere else");
 	host_remove(FOLDER(15));
 	works("the last of the names", FOLDER(15));

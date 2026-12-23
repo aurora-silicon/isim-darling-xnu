@@ -33,29 +33,31 @@ long sys_sendmsg_nocancel(int socket, const struct bsd_msghdr* msg, int flags)
 
 static long sys_sendmsg_common(int socket, const struct bsd_msghdr* msg, int flags, bool cancelable)
 {
-	int ret, linux_flags;
+	int ret, linux_flags, dirfd = -1;
 	struct linux_msghdr lmsg;
 	struct linux_cmsghdr* lchdr = NULL;
-	struct bsd_sockaddr* xname;
+	struct sockaddr_fixup* fixed = NULL;
+	int namelen = 0;
 	long route_ret;
 
 	if (ROUTE_SOCKET_ACTIVE() && route_socket_writev(socket, msg->msg_iov, msg->msg_iovlen, msg->msg_name != NULL, EMSGSIZE,
 			&route_ret))
 		return route_ret;
 
+	// x86Sim: the address as in sendto(). A PF_LOCAL path was handed on as it was, so it named a file of the host: a
+	// datagram for the program's /tmp/x went to a socket in the host's /tmp, whoever's that was.
 	if (msg->msg_name != NULL && msg->msg_namelen > 0)
 	{
-		struct sockaddr_fixup* saddr = __builtin_alloca(msg->msg_namelen);
-		memcpy(saddr, msg->msg_name, msg->msg_namelen);
-		saddr->linux_family = sfamily_bsd_to_linux(saddr->bsd_family);
-		lmsg.msg_name = saddr;
-	}
-	else if (msg->msg_namelen == 0)
-	{
-		lmsg.msg_name = NULL;
+		if (msg->msg_namelen > 512)
+			return -EINVAL;
+		fixed = __builtin_alloca(sockaddr_fixup_size_from_bsd(msg->msg_name, msg->msg_namelen));
+		namelen = sockaddr_fixup_from_bsd_fd(fixed, msg->msg_name, msg->msg_namelen, &dirfd);
+		if (namelen < 0)
+			return namelen;
 	}
 
-	lmsg.msg_namelen = msg->msg_namelen;
+	lmsg.msg_name = fixed;
+	lmsg.msg_namelen = namelen;
 	lmsg.msg_iov = msg->msg_iov;
 	lmsg.msg_iovlen = msg->msg_iovlen;
 
@@ -75,6 +77,8 @@ static long sys_sendmsg_common(int socket, const struct bsd_msghdr* msg, int fla
 		lchdr = (struct linux_cmsghdr*)malloc(lmsg.msg_controllen);
 		if (lchdr == NULL)
 		{
+			if (dirfd >= 0)
+				LINUX_SYSCALL1(__NR_close, dirfd);
 			return -ENOMEM;
 		}
 
@@ -107,6 +111,8 @@ static long sys_sendmsg_common(int socket, const struct bsd_msghdr* msg, int fla
 #else
 	ret = LINUX_SYSCALL_C(cancelable, __NR_sendmsg, socket, &lmsg, linux_flags);
 #endif
+	if (dirfd >= 0)   // (a long path, reached through its directory's descriptor: duct.c)
+		LINUX_SYSCALL1(__NR_close, dirfd);
 
 	if (ret < 0) {
 		ret = errno_linux_to_bsd(ret);
