@@ -515,6 +515,16 @@ static bool wq_batch_starting(struct wq_kevent_data* data)
 	return m > 0;
 }
 
+// No thread could be created: the events wait again, and a delete finds them (wq_take_vanished)
+static void wq_batch_not_started(struct wq_kevent_data* data)
+{
+	struct wq_batch_slot* slot = (struct wq_batch_slot*) ((char*) data - offsetof(struct wq_batch_slot, data));
+
+	libsimple_lock_lock(&wq_batch_lock);
+	slot->waits = true;
+	libsimple_lock_unlock(&wq_batch_lock);
+}
+
 // Hand one batch to a workqueue thread; its changes are applied when it returns
 static void wq_deliver(struct kevent_qos_s* events, int n, int priority)
 {
@@ -545,6 +555,7 @@ static void wq_deliver(struct kevent_qos_s* events, int n, int priority)
 		.sem = 0,
 		.capacity = WQ_KEVENT_RETURN_MAX,
 		.starting = wq_batch_starting,
+		.not_started = wq_batch_not_started,
 		.returned = wq_batch_returned,
 	};
 	libsimple_lock_unlock(&wq_batch_lock);

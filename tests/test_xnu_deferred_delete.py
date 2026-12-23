@@ -268,9 +268,9 @@ static int vanished(int workloop)
 }
 
 /*
- * No thread could be created for the event of a vanished port, and it waits again. A delete that came in between was
- * deferred, and so is one that comes while the manager thread has the event. Then it is an event like any other, for a
- * canceled Mach channel can't take EV_VANISHED.
+ * No thread could be created for the event of a vanished port, and it waits again: a delete finds it there. One that came
+ * in between was deferred, and so is one that comes while the manager thread has the event. Then it is an event like any
+ * other, for a canceled Mach channel can't take EV_VANISHED.
  */
 static int again(int workloop)
 {
@@ -278,7 +278,7 @@ static int again(int workloop)
 	struct kevent_qos_s ch, sent;
 	struct kevent64_s receipt;
 
-	for (int when = 1; when < 3 && !failed; when++) { /* the delete: after the failed start, during it, before the event is queued */
+	for (int when = 0; when < 3 && !failed; when++) { /* the delete: after the failed start, during it, before the event is queued */
 		ch = knote(EV_ADD | EV_ENABLE | EV_VANISHED);
 		answer = ended_knotes = 0;
 		wq_apply_changes(&ch, 1, &receipt, workloop ? QUEUE : 0);
