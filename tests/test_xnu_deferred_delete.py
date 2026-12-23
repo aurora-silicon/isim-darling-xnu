@@ -46,6 +46,7 @@ def emulation():
 HARNESS = r'''
 #include <errno.h>
 #include <pthread.h>
+#include <sched.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -62,6 +63,7 @@ HARNESS = r'''
 #define EV_RECEIPT 0x0040
 #define EV_DISPATCH 0x0080
 #define EV_UDATA_SPECIFIC 0x0100
+#define EV_VANISHED 0x0200
 #define EV_ERROR 0x4000
 #define EVFILT_TIMER (-7)
 #define EVFILT_MACHPORT (-8)
@@ -100,15 +102,17 @@ typedef pthread_mutex_t libsimple_lock_t;
 static uint32_t wl_port_mask(uint64_t name) { return (uint32_t) name & ~3u; }
 static uint32_t wl_self(void) { return 0x100; }
 
-/* The kqueue behind the workloops: it gives the answer the test wants */
-static int default_kq = 3, answer;
+/* The kqueue behind the workloops: it gives the answer the test wants. The owner's delete always ends the knote */
+static int default_kq = 3, answer, ended_knotes;
 static long sys_kevent64(int kq, const struct kevent64_s* changes, int nchanges, struct kevent64_s* events, int nevents,
 	unsigned int flags, const struct timespec* timeout)
 {
 	for (int i = 0; i < nchanges; i++) {
 		events[i] = changes[i];
 		events[i].flags |= EV_ERROR;
-		events[i].data = answer;
+		const bool owners = (changes[i].flags & (EV_DELETE | EV_ENABLE)) == (EV_DELETE | EV_ENABLE);
+		ended_knotes += owners;
+		events[i].data = owners ? 0 : answer;
 	}
 	return nchanges;
 }
@@ -186,13 +190,149 @@ static int outside(int deletion)
 	return failed;
 }
 
+/*
+ * The port of a source has vanished. While that event waits for a worker, the delete takes it back and is finished, and the
+ * event beside it stays. Once a worker has it, the delete is deferred like any other.
+ */
+static int vanished(int workloop)
+{
+	struct kevent_qos_s sources[] = { knote(0), knote(0), knote(0) }, events[3], ch;
+	struct kevent64_s receipt;
+
+	for (int turn = 0; turn < 2 * WQ_BATCH_SLOTS && !failed; turn++) {
+		answer = ended_knotes = 0;
+		for (int i = 0; i < 3; i++) {
+			sources[i].ident += 0x100 * i;
+			sources[i].udata += 0x10 * i;
+			ch = sources[i];
+			ch.flags |= EV_ADD | EV_ENABLE | EV_VANISHED;
+			wq_apply_changes(&ch, 1, &receipt, workloop ? QUEUE : 0);
+			events[i] = sources[i];
+			events[i].flags |= EV_ONESHOT | (i == 1 ? 0 : EV_VANISHED);
+		}
+		if (workloop)
+			for (int i = 0; i < 3; i++)
+				wl_post_event(QUEUE, &events[i]);
+		else
+			wq_deliver(events, 3, 0);
+		answer = EINPROGRESS;
+		ch = sources[0];
+		ch.flags |= EV_DELETE;
+		wq_apply_changes(&ch, 1, &receipt, workloop ? QUEUE : 0);
+		expect("the delete of the vanished port's source", receipt.data, 0);
+		expect("the knote is gone", ended_knotes, 1);
+		expect("the source is live", wq_knote_live(&sources[0]), 0);
+		ch = sources[1];
+		ch.flags |= EV_DELETE;
+		wq_apply_changes(&ch, 1, &receipt, workloop ? QUEUE : 0);
+		expect("the delete of a source with a message", receipt.data, EINPROGRESS);
+		expect("its source is live", wq_knote_live(&sources[1]), 1);
+		expect("events for the worker", batch(), 2);
+		if (failed)
+			break;
+		expect("the first one is the message", asked->events[0].udata == sources[1].udata, 1);
+		expect("its flags", asked->events[0].flags, SOURCE | EV_ONESHOT);
+		/* the worker has the other vanished port's event */
+		ch = sources[2];
+		ch.flags |= EV_DELETE;
+		wq_apply_changes(&ch, 1, &receipt, workloop ? QUEUE : 0);
+		expect("the delete when a worker has the event", receipt.data, EINPROGRESS);
+		expect("knotes that are gone", ended_knotes, 1);
+		/* the owners end both, and then the one that is alone: no worker gets anything */
+		answer = 0;
+		for (int i = 1; i < 3; i++) {
+			ch = sources[i];
+			ch.flags |= EV_DELETE | EV_ENABLE;
+			wq_apply_changes(&ch, 1, &receipt, workloop ? QUEUE : 0);
+		}
+		expect("events afterwards", next_batch(), 0);
+		ch = sources[0];
+		ch.flags |= EV_ADD | EV_ENABLE | EV_VANISHED;
+		wq_apply_changes(&ch, 1, &receipt, workloop ? QUEUE : 0);
+		if (workloop)
+			wl_post_event(QUEUE, &events[0]);
+		else
+			wq_deliver(events, 1, 0);
+		answer = EINPROGRESS;
+		ch = sources[0];
+		ch.flags |= EV_DELETE;
+		wq_apply_changes(&ch, 1, &receipt, workloop ? QUEUE : 0);
+		expect("the delete of the only one", receipt.data, 0);
+		expect("events after that", batch(), 0);
+		asked = NULL;
+		for (int i = 0; i < 3; i++)
+			sources[i] = knote(0);
+	}
+	expect("free places for batches", wq_batch_free_sem, WQ_BATCH_SLOTS);
+	return failed;
+}
+
+/* The delete and the worker's start at the same moment: either the source is deleted, or the worker has its event */
+static int here, got;
+static void both(void) /* (a barrier's futex would let one of them go much later) */
+{
+	const int turn = __atomic_load_n(&here, __ATOMIC_ACQUIRE) / 2;
+	__atomic_add_fetch(&here, 1, __ATOMIC_ACQ_REL);
+	for (long spins = 0; __atomic_load_n(&here, __ATOMIC_ACQUIRE) / 2 == turn; spins++)
+		if (spins > 20000)
+			sched_yield();
+}
+static void* starts(void* unused)
+{
+	for (;;) {
+		both();
+		if (asked == NULL)
+			return NULL;
+		got = batch();
+		both();
+	}
+}
+static int race(int workloop)
+{
+	struct kevent_qos_s ch, event = knote(EV_ONESHOT | EV_VANISHED);
+	struct kevent64_s receipt;
+	int deleted = 0, wrong = 0;
+	pthread_t worker;
+
+	pthread_create(&worker, NULL, starts, NULL);
+	for (int i = 0; i < 20000; i++) {
+		ch = knote(EV_ADD | EV_ENABLE);
+		answer = 0;
+		wq_apply_changes(&ch, 1, &receipt, workloop ? QUEUE : 0);
+		if (workloop)
+			wl_post_event(QUEUE, &event);
+		else
+			wq_deliver(&event, 1, 0);
+		answer = EINPROGRESS;
+		ch = knote(EV_DELETE);
+		both();
+		for (volatile int wait = i % 200; wait > 0; wait--);
+		wq_apply_changes(&ch, 1, &receipt, workloop ? QUEUE : 0);
+		both();
+		deleted += receipt.data == 0;
+		wrong += (receipt.data == 0) != (got == 0);
+		if (got != 0) { /* the worker's libdispatch ends it */
+			ch = knote(EV_DELETE | EV_ENABLE);
+			wq_apply_changes(&ch, 1, &receipt, workloop ? QUEUE : 0);
+			asked->nevents = 0;
+			asked->returned(asked);
+		}
+	}
+	asked = NULL;
+	both();
+	pthread_join(worker, NULL);
+	expect("deleted and delivered, or neither", wrong, 0);
+	expect("both came first at times", deleted > 0 && deleted < 20000, 1);
+	return failed;
+}
+
 int main(int argc, char** argv)
 {
 	const int deletion = atoi(argv[1]);
 	struct kevent_qos_s event = knote(0);
 
 	if (argc > 2)
-		return outside(deletion);
+		return !strcmp(argv[2], "race") ? race(deletion) : !strcmp(argv[2], "vanished") ? vanished(deletion) : outside(deletion);
 	expect("add", change(EV_ADD | EV_ENABLE, 0), 0);
 	wl_post_event(QUEUE, &event);
 	expect("a worker's events", batch(), 1);
@@ -250,6 +390,17 @@ class DeferredDelete(unittest.TestCase):
         for answer in (0, 2, 9, 12):  # deleted, ENOENT, EBADF, ENOMEM
             with self.subTest(answer=answer):
                 self.check(answer)
+
+    def test_a_vanished_port_in_a_workloop(self):
+        self.check(1, 'vanished')
+
+    def test_a_vanished_port_outside_of_a_workloop(self):
+        self.check(0, 'vanished')
+
+    def test_a_vanished_port_while_a_worker_starts(self):
+        for workloop in (1, 0):
+            with self.subTest(workloop=workloop):
+                self.check(workloop, 'race')
 
     def test_event_outside_of_a_workloop(self):
         for answer in (115, 0, 2, 9):
