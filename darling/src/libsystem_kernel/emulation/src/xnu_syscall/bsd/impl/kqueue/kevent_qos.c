@@ -411,7 +411,8 @@ static void wq_qos_forget(const struct kevent_qos_s* ch)
 	libsimple_lock_unlock(&wq_qos_lock);
 }
 
-// x86Sim: a file is about to be closed. Its knotes end with it (kqueue_closed_fd), and nobody has to delete them.
+// x86Sim: a file is about to be closed. Its knotes end with it (kqueue_closed_fd), and nobody has to delete them. But one
+// whose delete was deferred still has its last event on the way to a worker, and its owner deletes it after that.
 void wq_qos_closed_fd(int fd)
 {
 	if (__atomic_load_n(&wq_qos_files, __ATOMIC_RELAXED) == 0)
@@ -424,7 +425,7 @@ void wq_qos_closed_fd(int fd)
 		{
 			struct wq_knote_qos* e = &wq_qos_table[n - 1];
 			next = e->next;
-			if (e->ident == (uint64_t) fd && e->filter == wq_file_filters[i])
+			if (e->ident == (uint64_t) fd && e->filter == wq_file_filters[i] && !e->last)
 				wq_qos_free_locked(e);
 		}
 	}

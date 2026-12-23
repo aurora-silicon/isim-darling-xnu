@@ -339,6 +339,35 @@ static int closed(int file)
 	return failed;
 }
 
+/* A file is closed while the last event of a source's deferred delete waits for a worker: the event still comes */
+static int closing(int on_workloop)
+{
+	struct kevent_qos_s canceled = source(EVFILT_READ, 7, 0x100), other = source(EVFILT_WRITE, 7, 0x200);
+	struct kevent64_s receipt;
+	const uint64_t id = on_workloop ? QUEUE : 0;
+
+	answer = 0;
+	canceled.flags |= EV_ADD | EV_ENABLE;
+	wq_apply_changes(&canceled, 1, &receipt, id);
+	expect("add", receipt.data, 0);
+	expect("add another", say(other, EV_ADD | EV_ENABLE, 0), 0);
+	canceled.flags = SOURCE;
+	if (on_workloop)
+		wl_post_event(QUEUE, &canceled);
+	else
+		wq_deliver(&canceled, 1, 0);
+	expect("delete", say(canceled, EV_DELETE, EINPROGRESS), EINPROGRESS);
+	wq_qos_closed_fd(7);
+	expect("the other source is live", wq_knote_live(&other), 0);
+	expect("events after the close", batch(), 1);
+	if (failed)
+		return 1;
+	expect("the event's flags", asked->events[0].flags, SOURCE | EV_ONESHOT);
+	expect("the owner's delete", say(canceled, EV_DELETE | EV_ENABLE, ENOENT), ENOENT);
+	expect("the source is live after its end", wq_knote_live(&canceled), 0);
+	return failed;
+}
+
 /*
  * The worker of a workloop comes back with a change that is refused, or asks for more events itself (kevent_id with room
  * for some), while the last event of a deferred delete waits. That event says so; the refused change, which goes back to
@@ -418,7 +447,7 @@ int main(int argc, char** argv)
 	struct kevent_qos_s event = knote(0);
 
 	if (argc > 2) {
-		static const struct { const char* name; int (*run)(int); } parts[] = { { "outside", outside }, { "refused", refused }, { "many", many }, { "closed", closed }, { "worker", worker }, { "ended", ended } };
+		static const struct { const char* name; int (*run)(int); } parts[] = { { "outside", outside }, { "refused", refused }, { "many", many }, { "closed", closed }, { "closing", closing }, { "worker", worker }, { "ended", ended } };
 		for (unsigned i = 0; i < sizeof(parts) / sizeof(parts[0]); i++)
 			if (!strcmp(argv[2], parts[i].name))
 				return parts[i].run(deletion);
@@ -497,6 +526,11 @@ class DeferredDelete(unittest.TestCase):
 
     def test_closed_files_and_children(self):
         self.check(5, 'closed')
+
+    def test_a_file_closed_before_the_last_event(self):
+        for on_workloop in (0, 1):
+            with self.subTest(on_workloop=on_workloop):
+                self.check(on_workloop, 'closing')
 
     def test_the_last_event_beside_a_refused_change(self):
         self.check(0, 'worker')
