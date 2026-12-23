@@ -1,0 +1,221 @@
+"""kevent_id: a deleted source's queued event goes with it, unless the deletion is deferred.
+
+A deletion that gets EINPROGRESS is deferred: libdispatch keeps the source until its event
+has come. The event may wait in the workloop's queue at that moment, and nothing else ends
+the source, so it has to stay there. After every other answer libdispatch frees the source,
+and no event may follow.
+
+The test compiles the workloop part of kevent_qos.c from the emulation source and answers
+for the kqueue behind it; Darling is not started.
+"""
+from pathlib import Path
+import os
+import subprocess
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+EMU = ROOT / 'darling/src/libsystem_kernel/emulation'
+KEVENT = EMU / 'src/xnu_syscall/bsd/impl/kqueue/kevent_qos.c'
+HEADER = EMU / 'include/xnu_syscall/bsd/impl/bsdthread/workq_kernreturn.h'
+
+
+def part(source, first, last):
+    start = source.index(first)
+    return source[start:source.index(last, start)]
+
+
+def emulation():
+    kevent, header = KEVENT.read_text(), HEADER.read_text()
+    return '\n'.join([
+        part(header, '#define WQOPS_', '#endif // WORKQ'),
+        *(l for l in kevent.splitlines() if l.startswith(('#define WQ_', '#define PTHREAD_PRIORITY_'))),
+        part(kevent, 'void kevent_qos_to_64(const struct kevent_qos_s *ev, struct kevent64_s* ev64)\n{', '#ifndef VARIANT_DYLD'),
+        part(kevent, 'struct wq_knote_qos\n{', '// x86Sim (Input 3): batches run'),
+        *(l for l in kevent.splitlines() if l.startswith('#define WL_MAX ')),
+        part(kevent, '#define WL_EVENTS ', 'static int wl_log_fd'),
+        # a worker's batch may be put together only when the worker starts
+        '#define STARTING(batch) ' + ('(batch)->starting(batch)' if '(*starting)' in header else 'true'),
+        'static void wl_returned(struct wq_kevent_data* data);',
+        part(kevent, 'static struct workloop* wl_get_locked(', '#else\nlong sys_kevent_id('),
+    ])
+
+
+HARNESS = r'''
+#include <errno.h>
+#include <pthread.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+#define EV_ADD 0x0001
+#define EV_DELETE 0x0002
+#define EV_ENABLE 0x0004
+#define EV_DISABLE 0x0008
+#define EV_RECEIPT 0x0040
+#define EV_DISPATCH 0x0080
+#define EV_UDATA_SPECIFIC 0x0100
+#define EV_ERROR 0x4000
+#define EVFILT_TIMER (-7)
+#define EVFILT_MACHPORT (-8)
+#define EVFILT_WORKLOOP (-17)
+#define NOTE_WL_THREAD_REQUEST 0x00000001
+#define NOTE_WL_SYNC_WAIT 0x00000004
+#define NOTE_WL_SYNC_WAKE 0x00000008
+#define NOTE_WL_COMMANDS_MASK 0x0000000f
+#define NOTE_WL_UPDATE_QOS 0x00000010
+#define NOTE_WL_END_OWNERSHIP 0x00000020
+#define NOTE_WL_DISCOVER_OWNER 0x00000080
+#define NOTE_WL_IGNORE_ESTALE 0x00000100
+#define EV_EXTIDX_WL_ADDR 1
+#define EV_EXTIDX_WL_MASK 2
+#define EV_EXTIDX_WL_VALUE 3
+#define KEVENT_FLAG_PARKING 0x10
+#define KEVENT_FLAG_ERROR_EVENTS 0x20
+#define KEVENT_FLAG_WORKLOOP 0x400
+
+struct kevent_qos_s { uint64_t ident; int16_t filter; uint16_t flags; int32_t qos; uint64_t udata;
+	uint32_t fflags, xflags; int64_t data; uint64_t ext[4]; };
+struct kevent64_s { uint64_t ident; int16_t filter; uint16_t flags; uint32_t fflags; int64_t data; uint64_t udata, ext[2]; };
+
+typedef pthread_mutex_t libsimple_lock_t;
+#define LIBSIMPLE_LOCK_INITIALIZER PTHREAD_MUTEX_INITIALIZER
+#define libsimple_lock_lock pthread_mutex_lock
+#define libsimple_lock_unlock pthread_mutex_unlock
+#define libsimple_once(...) ((void) 0)
+#define darling_foreign_libsystem() true
+#define is_sync_ipc(change) false
+#define __simple_printf printf
+#define wq_dbg_line(...) ((void) 0)
+#define WLTRACE(...) ((void) 0)
+#define WLLOG(...) ((void) 0)
+#define WQDBG(...) ((void) 0)
+static uint32_t wl_port_mask(uint64_t name) { return (uint32_t) name & ~3u; }
+static uint32_t wl_self(void) { return 0x100; }
+
+/* The kqueue behind the workloops: it gives the answer the test wants */
+static int default_kq = 3, answer;
+static long sys_kevent64(int kq, const struct kevent64_s* changes, int nchanges, struct kevent64_s* events, int nevents,
+	unsigned int flags, const struct timespec* timeout)
+{
+	for (int i = 0; i < nchanges; i++) {
+		events[i] = changes[i];
+		events[i].flags |= EV_ERROR;
+		events[i].data = answer;
+	}
+	return nchanges;
+}
+
+static int wq_batch_slots[1];
+long sys_kevent_id(unsigned long long id, const struct kevent_qos_s* changelist, int nchanges, struct kevent_qos_s* eventlist,
+	int nevents, void* data_out, unsigned long* data_available, unsigned int flags);
+
+@SOURCE@
+
+/* No worker starts by itself: the test is the one worker, and takes the batch when it is asked for */
+static struct wq_kevent_data* asked;
+static int batch(void) { return asked != NULL && STARTING(asked) ? asked->nevents : 0; }
+long sys_workq_kernreturn(int options, void* item, int affinity, int prio) { asked = item; return 0; }
+int sem_down(int* sem, int timeout) { abort(); }
+void sem_up(int* sem) { abort(); }
+bool wq_sync_wait_begin(void) { abort(); }
+void wq_sync_wait_end(void) { abort(); }
+void wq_sync_wait(int* sem, const bool* woken) { abort(); }
+bool wq_drain(void) { abort(); }
+
+#define QUEUE 0x100000
+#define SOURCE (EV_DISPATCH | EV_UDATA_SPECIFIC)
+
+static struct kevent_qos_s knote(int flags)
+{
+	return (struct kevent_qos_s) { .ident = 0x903, .filter = EVFILT_MACHPORT, .flags = SOURCE | flags, .udata = 0x7000 };
+}
+static int change(int flags, int kqueue_says)
+{
+	struct kevent_qos_s ch = knote(flags), error;
+	answer = kqueue_says;
+	int n = sys_kevent_id(QUEUE, &ch, 1, &error, 1, NULL, NULL, KEVENT_FLAG_WORKLOOP | KEVENT_FLAG_ERROR_EVENTS);
+	return n < 0 ? -n : n ? error.data : 0;
+}
+static int failed;
+static void expect(const char* what, int got, int wanted)
+{
+	if (got == wanted)
+		return;
+	failed = 1;
+	printf("%s: %d, not %d\n", what, got, wanted);
+}
+
+/* The events the worker gets when it comes back for more */
+static int next_batch(void)
+{
+	struct wq_kevent_data* mine = asked;
+	asked = NULL;
+	mine->nevents = 0;
+	mine->returned(mine);
+	return batch();
+}
+
+int main(int argc, char** argv)
+{
+	const int deletion = atoi(argv[1]);
+	struct kevent_qos_s event = knote(0);
+
+	expect("add", change(EV_ADD | EV_ENABLE, 0), 0);
+	wl_post_event(QUEUE, &event);
+	expect("a worker's events", batch(), 1);
+	if (failed)
+		return 1;
+
+	/* while it is busy, the next event comes in and waits, and another thread deletes the source, twice */
+	wl_post_event(QUEUE, &event);
+	expect("delete", change(EV_DELETE, deletion), deletion);
+	if (deletion == EINPROGRESS)
+		expect("delete again", change(EV_DELETE, deletion), deletion);
+	expect("events after the deletion", next_batch(), deletion == EINPROGRESS ? 1 : 0);
+
+	if (deletion == EINPROGRESS) {
+		/* the owner has it and ends the source: what comes now is for nobody */
+		wl_post_event(QUEUE, &event);
+		expect("the owner's delete", change(EV_DELETE | EV_ENABLE, 0), 0);
+		wl_post_event(QUEUE, &event);
+		expect("events after the end", next_batch(), 0);
+	}
+	return failed;
+}
+'''
+
+
+class DeferredDelete(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory()
+        source = Path(cls.tmp.name) / 'test.c'
+        cls.binary = source.with_suffix('')
+        source.write_text(HARNESS.replace('@SOURCE@', emulation()))
+        subprocess.run([os.environ.get('CC', 'cc'), '-std=gnu11', '-O1', '-g', '-w', '-fsanitize=address,undefined', '-D_GNU_SOURCE',
+                        '-o', str(cls.binary), str(source), '-lpthread'], check=True)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.tmp.cleanup()
+
+    def check(self, answer):
+        run = subprocess.run([str(self.binary), str(answer)], capture_output=True, text=True, timeout=20)
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr[-3000:])
+
+    def test_deferred_delete_keeps_the_event(self):
+        self.check(115)  # EINPROGRESS
+
+    def test_no_event_after_any_other_answer(self):
+        for answer in (0, 2, 9, 12):  # deleted, ENOENT, EBADF, ENOMEM
+            with self.subTest(answer=answer):
+                self.check(answer)
+
+
+if __name__ == '__main__':
+    unittest.main()

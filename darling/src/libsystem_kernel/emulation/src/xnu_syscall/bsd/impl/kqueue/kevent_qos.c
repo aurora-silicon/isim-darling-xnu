@@ -1194,7 +1194,9 @@ long sys_kevent_id(unsigned long long id, const struct kevent_qos_s *changelist,
 			struct kevent64_s rc;
 			int nr = wq_apply_changes(ch, 1, &rc, id);
 			err = nr < 0 ? -nr : ((nr > 0 && (rc.flags & EV_ERROR)) ? rc.data : 0);
-			if (ch->flags & (EV_DELETE | EV_DISABLE))
+			// x86Sim: a deferred delete (EINPROGRESS) leaves the queued event: libdispatch keeps the source until that
+			// event has come, and nothing else would end it
+			if ((ch->flags & EV_DISABLE) || ((ch->flags & EV_DELETE) && err != EINPROGRESS))
 			{
 				libsimple_lock_lock(&wl_lock);
 				struct workloop* wl = wl_get_locked(id);
