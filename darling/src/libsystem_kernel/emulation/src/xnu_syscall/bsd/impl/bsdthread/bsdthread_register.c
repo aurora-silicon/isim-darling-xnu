@@ -1,4 +1,5 @@
 #include <darling/emulation/xnu_syscall/bsd/impl/bsdthread/bsdthread_register.h>
+#include <darling/emulation/xnu_syscall/bsd/impl/bsdthread/workq_kernreturn.h>
 
 #include <sys/errno.h>
 #include <stdint.h>
@@ -203,7 +204,47 @@ void pthread_entry_point_wrapper(void* self, int thread_port, void* funptr,
 	__builtin_unreachable();
 }
 
-// Called once when a workqueue thread starts; reused threads call wqueue_entry_point_asm_jump directly.
+static void wqueue_entry_point_asm_jump(void* self, int thread_port, void* stackaddr,
+		void* item, int reuse, int nevents, uintptr_t sp);
+
+/*
+ * x86Sim: a workqueue thread starts, new or reused, on an empty stack that ends at `top`. The messages of its events come
+ * first (see wq_message_size), and _start_wqthread begins below them, as in XNU.
+ */
+static __attribute__((noinline)) void wqueue_enter_with_messages(void* self, int thread_port, void* stackaddr,
+		void* item, int reuse, int nevents, uintptr_t top, int nmessages)
+{
+	unsigned long size;
+
+	wq_messages_fit(item, nmessages, WQ_MESSAGES_MAX, &size);
+	wq_take_messages(item, nmessages, (char*) (top - size));
+	wqueue_entry_point_asm_jump(self, thread_port, stackaddr, item, reuse, nevents, top - size);
+}
+
+static void __attribute__((noreturn)) wqueue_enter(void* self, int thread_port, void* stackaddr,
+		void* item, int reuse, int nevents, uintptr_t top)
+{
+	unsigned long size = 0;
+	int nmessages = 0;
+
+	top &= ~(uintptr_t) 15;
+	if (item != NULL && nevents > 0) // (WORKQ_EXIT_THREAD_NKEVENT is negative)
+		nmessages = wq_messages_fit(item, nevents, WQ_MESSAGES_MAX, &size);
+	if (size != 0)
+	{
+		// Nothing returns into the frames there are now, so the messages may go over them, but not over the frame of the
+		// function that moves them. It is called from below their place.
+		const uintptr_t here = (uintptr_t) __builtin_frame_address(0), below = top - size - 256;
+		if (here > below)
+			*(volatile char*) __builtin_alloca(here - below) = 0;
+		wqueue_enter_with_messages(self, thread_port, stackaddr, item, reuse, nevents, top, nmessages);
+		__builtin_trap(); // (it doesn't return. A call at the very end could give the stack back first)
+	}
+	wqueue_entry_point_asm_jump(self, thread_port, stackaddr, item, reuse, nevents, top);
+	__builtin_unreachable();
+}
+
+// Called once when a workqueue thread starts; reused threads come in through wqueue_entry_point_asm_jump_entry_stack.
 void wqueue_entry_point_wrapper(void* self, int thread_port, void* stackaddr,
 		void* item, int reuse, int nevents)
 {
@@ -222,7 +263,8 @@ void wqueue_entry_point_wrapper(void* self, int thread_port, void* stackaddr,
 	_pthread_setspecific_direct(__PTK_DARLING_WQ_ENTRY_SP, sp);
 	_pthread_setspecific_direct(__PTK_DARLING_WQ_FLAGS, reuse); // x86Sim: see wq_mgr_* in workq_kernreturn.c
 	set_thread_handles((uintptr_t) self);
-	wqueue_entry_point_asm_jump(self, thread_port, stackaddr, item, reuse, nevents);
+	// self sits right above the usable stack
+	wqueue_enter(self, thread_port, stackaddr, item, reuse, nevents, (uintptr_t) self);
 }
 
 // x86Sim: re-enter _start_wqthread for a reused workqueue thread with rsp reset to where the
@@ -234,38 +276,18 @@ void wqueue_entry_point_asm_jump_entry_stack(void* self, int thread_port, void* 
 	uintptr_t entry_sp = _pthread_getspecific_direct(__PTK_DARLING_WQ_ENTRY_SP);
 	_pthread_setspecific_direct(__PTK_DARLING_WQ_FLAGS, reuse); // x86Sim: see wq_mgr_* in workq_kernreturn.c
 #if !defined(__x86_64__)
-	// The aarch64 and i386 jumps already restart _start_wqthread on an empty stack (sp = self)
-	(void) entry_sp;
-	wqueue_entry_point_asm_jump(self, thread_port, stackaddr, item, reuse, nevents);
-#else
-	if (entry_sp == 0)
-		wqueue_entry_point_asm_jump(self, thread_port, stackaddr, item, reuse, nevents);
-
-	register void* arg1 asm("rdi") = self;
-	register int   arg2 asm("esi") = thread_port;
-	register void* arg3 asm("rdx") = stackaddr;
-	register void* arg4 asm("rcx") = item;
-	register int   arg5 asm("r8d") = reuse;
-	register int   arg6 asm("r9d") = nevents;
-	register uintptr_t sp asm("r10") = entry_sp;
-	register void* entry asm("r11") = wqueue_entry_point;
-
-	__asm__ __volatile__ (
-		"movq %[sp], %%rsp\n"
-		"jmpq *%[entry]\n"
-		::
-		"r"(arg1),"r"(arg2),"r"(arg3),"r"(arg4),"r"(arg5),"r"(arg6),
-		[sp] "r"(sp), [entry] "r"(entry)
-	);
+	// On aarch64 and i386, _start_wqthread starts right below self every time
+	entry_sp = 0;
 #endif
-	__builtin_unreachable();
+	wqueue_enter(self, thread_port, stackaddr, item, reuse, nevents, entry_sp != 0 ? entry_sp : (uintptr_t) self);
 }
 
 // Before you make any changes to the assembly code, I strongly recommend looking at the `_start_wqthread`
 // code. `_start_wqthread` does not follow the usual calling conventions you would expect. You can find the
 // source in `libpthread/src/pthread_asm.S`.
-void wqueue_entry_point_asm_jump(void* self, int thread_port, void* stackaddr,
-		void* item, int reuse, int nevents) {
+// x86Sim: `sp` is where the empty stack ends that it starts on, 16-byte aligned.
+static void wqueue_entry_point_asm_jump(void* self, int thread_port, void* stackaddr,
+		void* item, int reuse, int nevents, uintptr_t sp) {
 	
 	// No additional function calls should occur beyond this point. Otherwise, we will risk our
 	// registers being call-clobbered. I recommend reading the following doc for more details:
@@ -277,6 +299,8 @@ void wqueue_entry_point_asm_jump(void* self, int thread_port, void* stackaddr,
 	register void* arg4 asm("rcx") = item;
 	register int   arg5 asm("r8d") = reuse;
 	register int   arg6 asm("r9d") = nevents;
+	register uintptr_t to_sp asm("r10") = sp;
+	register void* entry asm("r11") = wqueue_entry_point;
 #elif __i386__
 	register void* arg1 asm("eax") = self;
 	register int   arg2 asm("ebx") = thread_port;
@@ -284,6 +308,7 @@ void wqueue_entry_point_asm_jump(void* self, int thread_port, void* stackaddr,
 	register void* arg4 asm("edx") = item;
 	register int   arg5 asm("edi") = reuse;
 	register int   arg6 asm("esi") = nevents;
+	const uintptr_t to[2] = { (uintptr_t) wqueue_entry_point, sp };
 #elif defined(__aarch64__) || defined(__arm64__)
 	register void* arg1 asm("x0") = self;
 	register int   arg2 asm("w1") = thread_port;
@@ -299,60 +324,62 @@ void wqueue_entry_point_asm_jump(void* self, int thread_port, void* stackaddr,
 		// call instruction will add the return address to the stack, causing
 		// it to be aligned).
 		// The kernel enters a workqueue thread on an empty stack, including when reusing one.
-		// self sits right above the usable stack. Without this, every reuse of a thread
-		// keeps the frames of the syscall that parked it, until the stack overflows.
-		"movq %%rdi, %%rsp\n"
+		// Without this, every reuse of a thread keeps the frames of the syscall that
+		// parked it, until the stack overflows.
+		"movq %[sp], %%rsp\n"
 		"xorq %%rbp, %%rbp\n"
 		"jmpq *%[wqueue_entry_point]\n"
 		::
 		// Arguments follow the usual x86_64 calling conventions.
 		"r"(arg1),"r"(arg2),"r"(arg3),"r"(arg4),"r"(arg5),"r"(arg6),
-		[wqueue_entry_point] "r"(wqueue_entry_point)
+		[sp] "r"(to_sp), [wqueue_entry_point] "r"(entry)
 	);
 #elif __i386__
 	__asm__ __volatile__ (
 		// As on x86_64, the kernel enters a workqueue thread on an empty stack whose top
-		// is self, which is 16-byte aligned. `_start_wqthread` relies on that alignment
+		// is 16-byte aligned. `_start_wqthread` relies on that alignment
 		// to keep every frame below it aligned. The frame of this function is not
 		// aligned when it is called from `workq_kernreturn` on a reused thread, and SSE
 		// spills to the stack then fault with SIGSEGV. Staying on this stack would also
 		// leak the frames of the syscall that parked the thread.
-		// All general purpose registers but ebp carry arguments, and the entry point may
-		// be addressed relative to esp or ebp, so it is copied to the top of the new
+		// All general purpose registers but ebp carry arguments, and `to` may be addressed
+		// relative to esp or ebp. The entry point is copied to the top of the new
 		// stack while the old one is still current, and entered with ret.
-		"pushl %[wqueue_entry_point]\n"
-		"popl -4(%[self])\n"
-		"leal -4(%[self]), %%esp\n"
+		"leal %[to], %%ebp\n"
+		"pushl (%%ebp)\n"
+		"movl 4(%%ebp), %%ebp\n"
+		"popl -4(%%ebp)\n"
+		"leal -4(%%ebp), %%esp\n"
 		"xorl %%ebp, %%ebp\n"
 		"ret\n"
 		::
 		// `_start_wqthread` does not follow the i386 calling conventions
 		// for arguments. Instead of storing the arguments into the stack,
 		// the arguments are stored in the registers.
-		[self] "r"(arg1),"r"(arg2),"r"(arg3),"r"(arg4),"r"(arg5),"r"(arg6),
-		[wqueue_entry_point] "rmi"(wqueue_entry_point)
+		"r"(arg1),"r"(arg2),"r"(arg3),"r"(arg4),"r"(arg5),"r"(arg6),
+		[to] "m"(to)
+		: "memory"
 	);
 #elif defined(__aarch64__) || defined(__arm64__)
 	__asm__ __volatile__ (
-		// Workqueue threads are allocated with `self` immediately above
-		// the stack. Re-entry must discard the previous workqueue frames;
+		// Re-entry must discard the previous workqueue frames;
 		// stackaddr (x2) is the bottom, not the top, of that stack.
-		// Save the target before clearing FP/LR in case the compiler used
-		// either register for the input operand.
+		// Use the operands before clearing FP/LR in case the compiler used
+		// either register for them.
 		"mov x16, %[wqueue_entry_point]\n"
+		"mov sp, %[stack_top]\n"
 		"mov x29, xzr\n"
 		"mov x30, xzr\n"
-		"mov sp, %[stack_top]\n"
 		"br x16\n"
 		::
 		"r"(arg1),"r"(arg2),"r"(arg3),"r"(arg4),"r"(arg5),"r"(arg6),
-		[stack_top] "r"(arg1),
+		[stack_top] "r"(sp),
 		[wqueue_entry_point] "r"(wqueue_entry_point)
 		: "memory", "x16"
 	);
 #elif defined(__ppc__)
 	// The ppc slice has no workqueue threads (no libdispatch; libpthread's _start_wqthread is not built for it).
-	(void)self; (void)thread_port; (void)stackaddr; (void)item; (void)reuse; (void)nevents;
+	(void)self; (void)thread_port; (void)stackaddr; (void)item; (void)reuse; (void)nevents; (void)sp;
 	__builtin_trap();
 #else
 	#error "Missing assembly for architecture"
