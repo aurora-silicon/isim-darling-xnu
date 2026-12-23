@@ -257,6 +257,7 @@ static void wq_slot_give(int* running, int* all)
 
 static void wq_start_one(int flags, struct wq_kevent_data* wq_event);
 static void wq_drain(void);
+static void wq_mgr_release(void);
 
 // x86Sim: a workqueue thread blocking in a workloop sync wait (dispatch_sync on a queue another thread owns) doesn't
 // count as running until it is woken. Each such waiter held a slot:
@@ -352,12 +353,24 @@ static void wq_drain(void)
 		libsimple_lock_unlock(&wq_request_lock);
 		if (!start)
 			return;
+		if (wq_event != NULL)
+		{
+			// Only now the batch gets its events. While it waited, the source of one can have been cancelled and freed
+			if (wq_event->starting != NULL && !wq_event->starting(wq_event))
+			{
+				if (flags & WQ_FLAG_THREAD_EVENT_MANAGER)
+					wq_mgr_release();
+				wq_slot_give(&workq_sem, &workq_all_sem);
+				continue;
+			}
+			wq_event_inflight_add(wq_event);
+		}
 		wq_start_one(flags, wq_event);
 	}
 }
 
-// x86Sim: wake a parked workqueue thread (or create one) per requested thread
-static void wq_spawn(int flags, struct wq_kevent_data* wq_event, int affinity)
+// Keeps a request; wq_drain starts it
+static void wq_request(int flags, struct wq_kevent_data* wq_event, int affinity)
 {
 	int i;
 
@@ -386,6 +399,12 @@ static void wq_spawn(int flags, struct wq_kevent_data* wq_event, int affinity)
 		wq_wanted[i].count += affinity;
 	}
 	libsimple_lock_unlock(&wq_request_lock);
+}
+
+// x86Sim: wake a parked workqueue thread (or create one) per requested thread
+static void wq_spawn(int flags, struct wq_kevent_data* wq_event, int affinity)
+{
+	wq_request(flags, wq_event, affinity);
 	wq_drain();
 }
 
@@ -470,7 +489,7 @@ static bool wq_mgr_claim(struct wq_kevent_data* wq_event)
 	return claimed;
 }
 
-// Called when an event manager thread finishes a run: start the next queued request
+// Called when an event manager thread finishes a run: the next queued request may start. The caller calls wq_drain
 static void wq_mgr_release(void)
 {
 	struct wq_kevent_data* next = NULL;
@@ -496,9 +515,9 @@ static void wq_mgr_release(void)
 	wq_dbg_line("mgr-release", (long) next, plain, wq_mgr_npending_kevent);
 
 	if (next != NULL)
-		wq_spawn(WQ_FLAG_THREAD_NEWSPI | WQ_FLAG_THREAD_EVENT_MANAGER | WQ_FLAG_THREAD_KEVENT, next, 1);
+		wq_request(WQ_FLAG_THREAD_NEWSPI | WQ_FLAG_THREAD_EVENT_MANAGER | WQ_FLAG_THREAD_KEVENT, next, 1);
 	else if (plain)
-		wq_spawn(WQ_FLAG_THREAD_NEWSPI | WQ_FLAG_THREAD_EVENT_MANAGER, NULL, 1);
+		wq_request(WQ_FLAG_THREAD_NEWSPI | WQ_FLAG_THREAD_EVENT_MANAGER, NULL, 1);
 }
 #endif
 
@@ -629,7 +648,6 @@ resume_thread: // we want the thread to resume, but it might be just to die
 		{
 			wq_event = (struct wq_kevent_data*) item;
 			affinity = 1;
-			wq_event_inflight_add(wq_event);
 		}
 		case WQOPS_QUEUE_REQTHREADS2: // with prop bucket
 		case WQOPS_QUEUE_REQTHREADS:

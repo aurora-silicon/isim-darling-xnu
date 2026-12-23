@@ -8,8 +8,8 @@
 // Darling specific
 #define WQOPS_QUEUE_REQTHREAD_FOR_KEVENT  0x100020
 
-// x86Sim: batches of events that can be with a workqueue thread, or wait for one, at the same time: one of each busy
-// workloop and one in each slot of the manager (both in kevent_qos.c)
+// x86Sim: batches of events that can be with a workqueue thread at the same time: one of each busy workloop and one in
+// each slot of the manager (both in kevent_qos.c)
 #define WL_MAX	1024
 #define WQ_BATCH_SLOTS	48
 #define WQ_MAX_INFLIGHT	(WL_MAX + WQ_BATCH_SLOTS)
@@ -24,6 +24,9 @@ struct wq_kevent_data
 	int workloop;
 	// x86Sim: number of kevent_qos_s slots at `events` (the thread may return any pointer inside)
 	int capacity;
+	// x86Sim: if set, called when there is a slot for its thread, not before: it puts the events into the batch. False:
+	// there are none any more, so no thread is needed, and the batch may already be in use again
+	bool (*starting)(struct wq_kevent_data* data);
 	// x86Sim: if set, called on the returning thread instead of sem_up(&sem)
 	void (*returned)(struct wq_kevent_data* data);
 	// x86Sim: while it waits for a thread (workq_kernreturn.c)

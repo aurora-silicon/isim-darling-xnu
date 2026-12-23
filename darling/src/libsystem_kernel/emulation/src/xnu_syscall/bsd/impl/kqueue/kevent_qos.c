@@ -408,6 +408,25 @@ static void wq_batch_returned(struct wq_kevent_data* data)
 	sem_up(&wq_batch_free_sem);
 }
 
+// There is a slot for the thread: events of knotes deleted since wq_deliver are dropped
+static bool wq_batch_starting(struct wq_kevent_data* data)
+{
+	struct wq_batch_slot* slot = (struct wq_batch_slot*) ((char*) data - offsetof(struct wq_batch_slot, data));
+	int i, m = 0;
+
+	for (i = 0; i < data->nevents; i++)
+		if (wq_knote_live(&slot->events[i]))
+			slot->events[m++] = slot->events[i];
+	data->nevents = m;
+	if (m > 0)
+		return true;
+	libsimple_lock_lock(&wq_batch_lock);
+	slot->used = false;
+	libsimple_lock_unlock(&wq_batch_lock);
+	sem_up(&wq_batch_free_sem);
+	return false;
+}
+
 // Hand one batch to a workqueue thread; its changes are applied when it returns
 static void wq_deliver(struct kevent_qos_s* events, int n, int priority)
 {
@@ -446,6 +465,7 @@ static void wq_deliver(struct kevent_qos_s* events, int n, int priority)
 		.nevents = m,
 		.sem = 0,
 		.capacity = WQ_KEVENT_RETURN_MAX,
+		.starting = wq_batch_starting,
 		.returned = wq_batch_returned,
 	};
 	sys_workq_kernreturn(WQOPS_QUEUE_REQTHREAD_FOR_KEVENT, &slot->data, 1, priority);
@@ -755,39 +775,52 @@ static struct workloop* wl_get_locked(uint64_t id)
 	return free_slot;
 }
 
+// There is a slot for the servicer: what is there now becomes its batch. Until now a delete finds its event among the
+// pending ones. False: nothing is left, or the workloop has an owner, and wl_bind_locked asks again when that ends.
+static bool wl_starting(struct wq_kevent_data* data)
+{
+	struct workloop* wl = (struct workloop*) ((char*) data - offsetof(struct workloop, data));
+	int n = 0;
+
+	libsimple_lock_lock(&wl_lock);
+	if (wl->owner == 0)
+	{
+		if (wl->has_request && wl->request_active)
+		{
+			wl->request_active = false;
+			struct kevent_qos_s* ev = &wl->batch.events[n++];
+			*ev = wl->request;
+			ev->flags &= ~(EV_ADD | EV_DELETE | EV_ERROR | EV_RECEIPT);
+			ev->data = 0;
+		}
+		memmove(&wl->batch.events[n], wl->pending, wl->npending * sizeof(struct kevent_qos_s));
+		n += wl->npending;
+		wl->npending = 0;
+	}
+	wl->batch.id = wl->id;
+	data->nevents = n;
+	wl->servicing = n > 0;
+	WLTRACE("bind 0x%llx: %d events\n", (unsigned long long) wl->id, n);
+	libsimple_lock_unlock(&wl_lock);
+	return n > 0;
+}
+
 // Called with wl_lock held. Returns true if the caller must request the thread
 // (after unlocking) with wl_request_thread.
 static bool wl_bind_locked(struct workloop* wl)
 {
-	int n = 0;
-	bool deliver_request = wl->has_request && wl->request_active;
-
 	// x86Sim: no servicer while a thread owns the workloop (XNU kqworkloop_wakeup)
-	if (wl->servicing || wl->owner != 0 || (!deliver_request && wl->npending == 0))
+	if (wl->servicing || wl->owner != 0 || (!(wl->has_request && wl->request_active) && wl->npending == 0))
 		return false;
 
-	if (deliver_request)
-	{
-		wl->request_active = false;
-		struct kevent_qos_s* ev = &wl->batch.events[n++];
-		*ev = wl->request;
-		ev->flags &= ~(EV_ADD | EV_DELETE | EV_ERROR | EV_RECEIPT);
-		ev->data = 0;
-	}
-	memmove(&wl->batch.events[n], wl->pending, wl->npending * sizeof(struct kevent_qos_s));
-	n += wl->npending;
-	wl->npending = 0;
-
-	wl->batch.id = wl->id;
 	wl->data = (struct wq_kevent_data) {
 		.events = wl->batch.events,
-		.nevents = n,
 		.workloop = 1,
 		.capacity = WL_EVENTS + 1,
+		.starting = wl_starting,
 		.returned = wl_returned,
 	};
 	wl->servicing = true;
-	WLTRACE("bind 0x%llx: %d events (request %d)\n", (unsigned long long) wl->id, n, deliver_request);
 	return true;
 }
 

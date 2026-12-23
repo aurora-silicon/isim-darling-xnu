@@ -39,6 +39,8 @@ def emulation():
         # an idle worker ends after 15 s: a test has it end sooner
         part(workq, 'static int extract_wq_flags(', '#define __PTHREAD_PRIORITY_CBIT_USER_INTERACTIVE').replace(
             'sem_down(&me.sem, 15)', 'sem_down(&me.sem, idle_seconds)'),
+        *(l for l in kevent.splitlines() if l.startswith('#define WQ_KEVENT_')),
+        part(kevent, 'struct wq_batch_slot\n', 'extern void sigexc_setup2(void);'),
         part(kevent, '#define WL_EVENTS ', 'static int wl_log_fd'),
         part(kevent, 'static struct workloop* wl_get_locked(', '#else\nlong sys_kevent_id('),
     ])
@@ -79,6 +81,7 @@ HARNESS = r'''
 #define EV_EXTIDX_WL_MASK 2
 #define EV_EXTIDX_WL_VALUE 3
 #define EV_UDATA_SPECIFIC 0x0100
+#define EVFILT_READ (-1)
 #define EVFILT_WORKLOOP (-17)
 #define KEVENT_FLAG_ERROR_EVENTS 0x20
 #define KEVENT_FLAG_WORKLOOP 0x400
@@ -87,7 +90,6 @@ HARNESS = r'''
 #define _PTHREAD_PRIORITY_COOPERATIVE_FLAG 0x08000000u
 #define _pthread_priority_thread_qos(priority) ((priority) >> 8 & 7)
 #define PTHREAD_PRIORITY_EVENT_MANAGER_FLAG 0x02000000
-#define WQ_KEVENT_PRIORITY 0x8ff
 
 struct kevent_qos_s { uint64_t ident; int16_t filter; uint16_t flags; int32_t qos; uint64_t udata;
 	uint32_t fflags, xflags; int64_t data; uint64_t ext[4]; };
@@ -128,14 +130,26 @@ static void __simple_printf(const char* format, ...)
 #define wq_dbg_line(...) ((void) 0)
 #define WLTRACE(...) ((void) 0)
 #define WLLOG(...) ((void) 0)
+#define WQDBG(...) ((void) 0)
 #define is_sync_ipc(change) false
-#define wq_knote_live(event) true
-#define wq_apply_changes(...) 0
+/* The sources of events, by ident. One that is deleted is freed in libdispatch: no worker may get its event any more */
+#define SOURCES 64
+static bool deleted[SOURCES];
+static bool wq_knote_live(const struct kevent_qos_s* event)
+{
+	return !__atomic_load_n(&deleted[event->ident], __ATOMIC_ACQUIRE);
+}
+static int wq_apply_changes(const struct kevent_qos_s* changes, int n, struct kevent64_s* results, uint64_t workloop)
+{
+	for (int i = 0; i < n; i++)
+		if (changes[i].flags & EV_DELETE)
+			__atomic_store_n(&deleted[changes[i].ident], true, __ATOMIC_RELEASE);
+	return 0;
+}
 #define darling_foreign_libsystem() true
 #define libsimple_once(...) ((void) 0)
 bool darling_x86sim_arm64;
 static int idle_seconds = 15;
-static char wq_batch_slots[48];
 struct wq_kevent_data;
 static void wl_returned(struct wq_kevent_data* data);
 long sys_kevent_id(unsigned long long id, const struct kevent_qos_s* changelist, int nchanges, struct kevent_qos_s* eventlist,
@@ -154,7 +168,7 @@ static pthread_mutex_t q_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct turn *q_first, **q_last = &q_first;
 static bool q_busy;
 static int errors, synced, blocks_run, waiting, workers, constrained, most_workers, most_constrained, names = 0x1000;
-static int created, ended;
+static int created, ended, seen[SOURCES];
 
 static struct kevent_qos_s knote(uint64_t ident, int flags, uint32_t fflags)
 {
@@ -271,10 +285,22 @@ static void* worker_runs(void)
 	if (counts)
 		grow(&constrained, &most_constrained);
 	if (run.events != NULL) {
-		const uint64_t id = ((uint64_t*) run.events)[-1];
+		const bool workloop = run.flags & WQ_FLAG_THREAD_WORKLOOP;
+		const uint64_t id = workloop ? ((uint64_t*) run.events)[-1] : 0;
 		int changes = 0;
+		bool block = false;
+		for (int i = 0; i < run.nevents; i++) {
+			if (run.events[i].filter == EVFILT_WORKLOOP)
+				block = true;
+			else
+				__atomic_add_fetch(&seen[run.events[i].ident], 1, __ATOMIC_ACQ_REL);
+		}
+		if (!block) {
+			__atomic_sub_fetch(&workers, 1, __ATOMIC_ACQ_REL);
+			sys_workq_kernreturn(workloop ? WQOPS_THREAD_WORKLOOP_RETURN : WQOPS_THREAD_KEVENT_RETURN, run.events, 0, 0);
+		}
 		__atomic_add_fetch(&blocks_run, 1, __ATOMIC_ACQ_REL);
-		if (hold)
+		if (__atomic_load_n(&hold, __ATOMIC_ACQUIRE))
 			sem_down(&go_on, -1);
 		change(id, 0, EV_DELETE, NOTE_WL_THREAD_REQUEST);
 		if (id == QUEUE)
@@ -490,6 +516,114 @@ static int queues(int n, int idle)
 	return done("queues that are idle are still searched", wl_table_end == 1);
 }
 
+/* While every slot is taken, events come and sources are deleted. What is left is delivered once, the rest never. */
+static struct kevent_qos_s event(uint64_t ident)
+{
+	return (struct kevent_qos_s) { .ident = ident, .filter = EVFILT_READ, .flags = EV_ADD };
+}
+static void post(uint64_t queue, uint64_t ident)
+{
+	struct kevent_qos_s ev = event(ident);
+	if (queue)
+		wl_post_event(queue, &ev);
+	else
+		wq_deliver(&ev, 1, WQ_KEVENT_PRIORITY);
+}
+static void delete_source(uint64_t queue, uint64_t ident)
+{
+	struct kevent_qos_s ch = event(ident);
+	ch.flags = EV_DELETE;
+	sys_kevent_id(queue, &ch, 1, NULL, 0, NULL, NULL, KEVENT_FLAG_WORKLOOP | KEVENT_FLAG_ERROR_EVENTS);
+}
+static bool every_slot_taken(void)
+{
+	const int taken = __atomic_load_n(&workers, __ATOMIC_ACQUIRE);
+	__atomic_store_n(&hold, true, __ATOMIC_RELEASE);
+	for (int i = 0; i < WQ_MAX_THREADS; i++)
+		change(QUEUE + 64 * (1 + i), 0, EV_ADD | EV_ENABLE, NOTE_WL_THREAD_REQUEST);
+	return wait_for(&blocks_run, WQ_MAX_THREADS - taken);
+}
+static bool every_slot_free(void)
+{
+	__atomic_store_n(&hold, false, __ATOMIC_RELEASE);
+	for (int i = 0; i < WQ_MAX_THREADS; i++)
+		sem_up(&go_on);
+	return all_back(WQ_MAX_THREADS, WQ_MAX_CONSTRAINED);
+}
+static int sources(const char* where)
+{
+	const uint64_t queue = !strcmp(where, "queue") ? QUEUE : 0, other = QUEUE - 64;
+	struct kevent_qos_s two[] = { event(2), event(3) };
+	int used = 0;
+	if (!every_slot_taken())
+		return done("not every slot is taken", false);
+	post(queue, 1);
+	if (queue) {
+		post(other, 2), post(other, 3);
+		change(QUEUE + 32, 0, EV_ADD | EV_ENABLE, NOTE_WL_THREAD_REQUEST);
+		change(QUEUE + 32, 0, EV_DELETE, NOTE_WL_THREAD_REQUEST);
+	} else
+		wq_deliver(two, 2, WQ_KEVENT_PRIORITY);
+	delete_source(queue, 1);
+	delete_source(other, 2);
+	if (!every_slot_free())
+		return done("stalled", false);
+	if (seen[1] || seen[2])
+		return done("a worker got the event of a deleted source", false);
+	if (seen[3] != 1)
+		return done("an event was not delivered once", false);
+	if (blocks_run != WQ_MAX_THREADS)
+		return done("a deleted request ran", false);
+	for (int i = 1; i <= 100; i++) {
+		post(queue, 4);
+		if (!wait_for(&seen[4], i))
+			return done("a later event was not delivered", false);
+	}
+	if (!all_back(WQ_MAX_THREADS, WQ_MAX_CONSTRAINED) || seen[4] != 100)
+		return done("a later event was not delivered once", false);
+	for (int i = 0; i < WQ_BATCH_SLOTS; i++)
+		used += wq_batch_slots[i].used;
+	return done("a batch was not given back", used == 0);
+}
+
+/* A thread owns a serial queue (dispatch_sync without waiting): no worker may run it until that thread ends it */
+static int owned_change(uint32_t fflags, uint64_t value)
+{
+	static uint64_t state = 0x5000;
+	struct kevent_qos_s ch = knote(0, EV_ADD | EV_ENABLE, NOTE_WL_THREAD_REQUEST | fflags), error;
+	ch.ext[EV_EXTIDX_WL_ADDR] = (uintptr_t) &state;
+	ch.ext[EV_EXTIDX_WL_MASK] = ~0ull;
+	ch.ext[EV_EXTIDX_WL_VALUE] = value;
+	int n = sys_kevent_id(QUEUE, &ch, 1, &error, 1, NULL, NULL, KEVENT_FLAG_WORKLOOP | KEVENT_FLAG_ERROR_EVENTS);
+	return n < 0 ? -n : n ? error.data : 0;
+}
+static int owner(bool late)
+{
+	const int busy = late ? WQ_MAX_THREADS : 0;
+	if (late && !every_slot_taken())
+		return done("not every slot is taken", false);
+	if (late) /* it waits for a slot when the thread gets the queue */
+		change(QUEUE, 0, EV_ADD | EV_ENABLE, NOTE_WL_THREAD_REQUEST);
+	if (owned_change(NOTE_WL_DISCOVER_OWNER, 0x5000))
+		return done("the change was refused", false);
+	post(QUEUE, 1);
+	if (late && !every_slot_free())
+		return done("stalled", false);
+	if (owned_change(NOTE_WL_DISCOVER_OWNER, 0x6000) != ESTALE
+			|| owned_change(NOTE_WL_DISCOVER_OWNER | NOTE_WL_IGNORE_ESTALE, 0x6000))
+		return done("an old value was not told apart", false);
+	my_name = 0x6000;
+	owned_change(NOTE_WL_END_OWNERSHIP, 0x5000);
+	usleep(100000);
+	if (blocks_run != busy || seen[1] || workq_sem != WQ_MAX_THREADS)
+		return done("a worker ran the queue of another thread", false);
+	my_name = 0x5000;
+	owned_change(NOTE_WL_END_OWNERSHIP, 0x5000);
+	if (!wait_for(&blocks_run, busy + 1) || !all_back(WQ_MAX_THREADS, WQ_MAX_CONSTRAINED))
+		return done("no worker ran the queue afterwards", false);
+	return done("the queue did not run once", blocks_run == busy + 1 && seen[1] == 1);
+}
+
 /* Pairs: the wake comes before, during or after the wait; the waiter deletes the entry */
 struct pair { int turn, back; uint32_t name; };
 static int pairs_left, rounds = 300;
@@ -600,6 +734,10 @@ int main(int argc, char** argv)
 		return pairs(n);
 	if (!strcmp(what, "cancels"))
 		return cancels(n);
+	if (!strcmp(what, "sources"))
+		return sources(argv[4]);
+	if (!strcmp(what, "owner"))
+		return owner(n);
 	one_asks = argc > 5 && !strcmp(argv[5], "one");
 	if (!strcmp(what, "queues"))
 		return queues(n, atoi(argv[4]));
@@ -685,6 +823,17 @@ class SyncWaiterTests(unittest.TestCase):
         for n in (513, 1000):
             with self.subTest(queues=n):
                 self.check('queues', n, 'native', 0, 'one')
+
+    def test_a_deleted_source_has_no_event(self):
+        # it is deleted while its event waits for a worker
+        for where in ('queue', 'no queue'):
+            with self.subTest(events=where):
+                self.check('sources', 0, 'native', where)
+
+    def test_no_worker_runs_a_queue_that_a_thread_owns(self):
+        for late in (0, 1):
+            with self.subTest(request_waits_for_a_slot=late):
+                self.check('owner', late)
 
     def test_idle_workers_end_and_new_ones_start(self):
         self.check('queues', 100, 'native', 1)
