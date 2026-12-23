@@ -84,6 +84,10 @@ static inline void wq_take_messages(struct kevent_qos_s* events, int n, char* da
 	}
 }
 
+// x86Sim (kevent_qos.c): the events whose source is to be deleted say that they are the last ones. For a worker's own thread,
+// before libdispatch has them
+void wq_mark_last(struct kevent_qos_s* events, int n);
+
 struct timespec;
 
 long sys_workq_kernreturn(int options, void* item, int affinity, int prio);
