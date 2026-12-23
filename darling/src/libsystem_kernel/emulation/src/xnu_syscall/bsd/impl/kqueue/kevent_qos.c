@@ -364,6 +364,12 @@ static enum wq_qos_change wq_qos_record(const struct kevent_qos_s* ch, uint64_t 
 	e = wq_qos_find_locked(ch->ident, ch->filter, ch->udata);
 	if (e != NULL && e->udata != ch->udata)
 		e = NULL;
+	if (e != NULL && e->over != 0 && (ch->flags & EV_ADD))
+	{
+		// a new source where one was that has ended: it has nothing of that one
+		wq_qos_free_locked(e);
+		e = NULL;
+	}
 
 	if (e != NULL)
 	{
@@ -375,7 +381,6 @@ static enum wq_qos_change wq_qos_record(const struct kevent_qos_s* ch, uint64_t 
 				e->workloop = workloop;
 			e->kq_ident = wl_kq_ident(workloop, ch);
 			e->last = false;
-			e->over = 0;
 		}
 	}
 	else if (ch->flags & EV_ADD)
