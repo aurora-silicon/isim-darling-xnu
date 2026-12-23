@@ -674,7 +674,7 @@ struct wl_waiter
 static struct workloop wl_table[WL_MAX];
 _Static_assert(sizeof(wl_table) / sizeof(wl_table[0]) + sizeof(wq_batch_slots) / sizeof(wq_batch_slots[0]) <= WQ_MAX_INFLIGHT,
 	"every batch needs a place while it is with a thread");
-static int wl_table_end; // the entries from here on were never used: searches stop here
+static int wl_table_end; // the entries from here on are idle or were never used: searches stop here
 static struct wl_waiter wl_waiters[WL_WAITERS];
 static int wl_waiters_end; // the entries from here on are unused: searches stop here
 static libsimple_lock_t wl_lock = LIBSIMPLE_LOCK_INITIALIZER;
@@ -715,7 +715,7 @@ static char wl_trace_buf[256];
 static struct workloop* wl_get_locked(uint64_t id)
 {
 	struct workloop* free_slot = NULL;
-	int i;
+	int i, end = 0;
 
 	// x86Sim: workloops were never freed, so a process that made more than WL_MAX of
 	// them over its life (backboardd: an XPC connection, and so a workloop, per Metal
@@ -728,11 +728,18 @@ static struct workloop* wl_get_locked(uint64_t id)
 		struct workloop* wl = &wl_table[i];
 		if (wl->used && wl->id == id)
 			return wl;
-		if (free_slot == NULL && (!wl->used || (!wl->servicing && !wl->has_request && wl->npending == 0 && !wl->owner)))
+		if (wl->used && (wl->servicing || wl->has_request || wl->npending != 0 || wl->owner))
+			end = i + 1;
+		else if (free_slot == NULL)
 			free_slot = wl;
 	}
-	if (free_slot == NULL && wl_table_end < WL_MAX)
-		free_slot = &wl_table[wl_table_end++];
+	// The entries after the last busy one need not be searched again (they are 9 KB apart). One of them can still have
+	// an id, but it is overwritten before it is searched: the end only moves on by one, to the entry that is taken now
+	wl_table_end = end;
+	if (free_slot == NULL && end < WL_MAX)
+		free_slot = &wl_table[end];
+	if (free_slot == &wl_table[end])
+		wl_table_end = end + 1;
 	if (free_slot == NULL)
 	{
 		WLLOG("workloop table full (id 0x%llx)\n", (unsigned long long) id);

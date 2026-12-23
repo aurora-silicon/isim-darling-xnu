@@ -486,7 +486,8 @@ static int queues(int n, int idle)
 		if (idle && !wait_for(&ended, created))
 			return done("idle workers did not end", false);
 	}
-	return done("queues that are idle kept their entries", wl_table_end <= n);
+	change(QUEUE, 0, EV_DELETE, NOTE_WL_THREAD_REQUEST);
+	return done("queues that are idle are still searched", wl_table_end == 1);
 }
 
 /* Pairs: the wake comes before, during or after the wait; the waiter deletes the entry */
