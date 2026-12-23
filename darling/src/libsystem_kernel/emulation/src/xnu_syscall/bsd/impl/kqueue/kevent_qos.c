@@ -192,6 +192,7 @@ struct wq_knote_qos
 	uint64_t udata;
 	int16_t filter;
 	bool used;
+	bool last; // x86Sim: its delete was deferred (wq_mark_last)
 	uint32_t qos;
 	// workloop the knote was registered on with kevent_id (0: the workq kqueue)
 	uint64_t workloop;
@@ -275,6 +276,7 @@ static void wq_qos_record(const struct kevent_qos_s* ch, uint64_t workloop)
 			if (!e->used || workloop != 0)
 				e->workloop = workloop;
 			e->used = true;
+			e->last = false;
 		}
 	}
 	else if (e != NULL && ch->qos != 0)
@@ -313,6 +315,40 @@ static bool wq_knote_live(const struct kevent_qos_s* ev)
 	live = wq_knote_live_locked(ev);
 	libsimple_lock_unlock(&wq_qos_lock);
 	return live;
+}
+
+/*
+ * x86Sim: a delete that gets EINPROGRESS is deferred, and the knote ends with the event that is on its way: that event
+ * says EV_ONESHOT, as XNU's last one does. Only then does libdispatch ask for the delete again once it has the event of
+ * a canceled Mach channel. libkqueue marks an event that it still has. One that waits for a worker by then is marked
+ * here, when the worker gets it. Not EV_DELETE: the knote is still there until its owner's delete.
+ */
+static void wq_delete_deferred(const struct kevent_qos_s* ch)
+{
+	struct wq_knote_qos* e;
+
+	libsimple_lock_lock(&wq_qos_lock);
+	e = wq_qos_find_locked(ch->ident, ch->filter, ch->udata);
+	if (e != NULL && e->udata == ch->udata)
+		e->last = true;
+	libsimple_lock_unlock(&wq_qos_lock);
+}
+
+static void wq_mark_last(struct kevent_qos_s* events, int n)
+{
+	struct wq_knote_qos* e;
+	int i;
+
+	libsimple_lock_lock(&wq_qos_lock);
+	for (i = 0; i < n; i++)
+	{
+		if (events[i].flags & EV_ERROR) // a change that failed, not an event
+			continue;
+		e = wq_qos_find_locked(events[i].ident, events[i].filter, events[i].udata);
+		if (e != NULL && e->last && e->udata == events[i].udata)
+			events[i].flags |= EV_DISPATCH | EV_UDATA_SPECIFIC | EV_ONESHOT;
+	}
+	libsimple_lock_unlock(&wq_qos_lock);
 }
 
 static uint32_t wq_qos_lookup(struct kevent_qos_s* ev, uint64_t* workloop)
@@ -363,7 +399,11 @@ static int wq_apply_changes(const struct kevent_qos_s* changelist, int nchanges,
 		if (!(changelist[i].flags & EV_DELETE) || nr < 0)
 			continue;
 		if (i < nr && (rc[i].flags & EV_ERROR) && rc[i].data != 0 && rc[i].data != ENOENT)
+		{
+			if (rc[i].data == EINPROGRESS)
+				wq_delete_deferred(&changelist[i]);
 			continue;
+		}
 		wq_qos_record(&changelist[i], workloop);
 	}
 	// callers without receipts get no results, as before
@@ -417,6 +457,7 @@ static bool wq_batch_starting(struct wq_kevent_data* data)
 	for (i = 0; i < data->nevents; i++)
 		if (wq_knote_live(&slot->events[i]))
 			slot->events[m++] = slot->events[i];
+	wq_mark_last(slot->events, m);
 	data->nevents = m;
 	if (m > 0)
 		return true;
@@ -849,6 +890,7 @@ static bool wl_starting(struct wq_kevent_data* data)
 			ev->data = 0;
 		}
 		memmove(&wl->batch.events[n], wl->pending, wl->npending * sizeof(struct kevent_qos_s));
+		wq_mark_last(&wl->batch.events[n], wl->npending);
 		n += wl->npending;
 		wl->npending = 0;
 	}
@@ -1229,6 +1271,7 @@ long sys_kevent_id(unsigned long long id, const struct kevent_qos_s *changelist,
 		{
 			int n = wl->npending < nevents - nout ? wl->npending : nevents - nout;
 			memmove(&eventlist[nout], wl->pending, n * sizeof(struct kevent_qos_s));
+			wq_mark_last(&eventlist[nout], n);
 			memmove(wl->pending, &wl->pending[n], (wl->npending - n) * sizeof(struct kevent_qos_s));
 			wl->npending -= n;
 			nout += n;

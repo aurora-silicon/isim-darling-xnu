@@ -2,11 +2,13 @@
 
 A deletion that gets EINPROGRESS is deferred: libdispatch keeps the source until its event
 has come. The event may wait in the workloop's queue at that moment, and nothing else ends
-the source, so it has to stay there. After every other answer libdispatch frees the source,
-and no event may follow.
+the source, so it has to stay there. It says that it is the last one (EV_ONESHOT), or
+libdispatch never ends a canceled Mach channel; not EV_DELETE, as the owner's delete is still
+to come. The same holds for an event that waits for a worker outside of the workloops. After
+every other answer libdispatch frees the source, and no event may follow.
 
-The test compiles the workloop part of kevent_qos.c from the emulation source and answers
-for the kqueue behind it; Darling is not started.
+The test compiles the event part of kevent_qos.c from the emulation source and answers for
+the kqueue behind it; Darling is not started.
 """
 from pathlib import Path
 import os
@@ -31,7 +33,7 @@ def emulation():
         part(header, '#define WQOPS_', '#endif // WORKQ'),
         *(l for l in kevent.splitlines() if l.startswith(('#define WQ_', '#define PTHREAD_PRIORITY_'))),
         part(kevent, 'void kevent_qos_to_64(const struct kevent_qos_s *ev, struct kevent64_s* ev64)\n{', '#ifndef VARIANT_DYLD'),
-        part(kevent, 'struct wq_knote_qos\n{', '// x86Sim (Input 3): batches run'),
+        part(kevent, 'struct wq_knote_qos\n{', '// x86Sim: no thread could be created for a request'),
         *(l for l in kevent.splitlines() if l.startswith('#define WL_MAX ')),
         part(kevent, '#define WL_EVENTS ', 'static int wl_log_fd'),
         # a worker's batch may be put together only when the worker starts
@@ -56,6 +58,7 @@ HARNESS = r'''
 #define EV_DELETE 0x0002
 #define EV_ENABLE 0x0004
 #define EV_DISABLE 0x0008
+#define EV_ONESHOT 0x0010
 #define EV_RECEIPT 0x0040
 #define EV_DISPATCH 0x0080
 #define EV_UDATA_SPECIFIC 0x0100
@@ -110,7 +113,10 @@ static long sys_kevent64(int kq, const struct kevent64_s* changes, int nchanges,
 	return nchanges;
 }
 
-static int wq_batch_slots[1];
+void sem_up(int* sem);
+int sem_down(int* sem, int timeout);
+long sys_workq_kernreturn(int options, void* item, int affinity, int prio);
+bool wq_drain(void);
 long sys_kevent_id(unsigned long long id, const struct kevent_qos_s* changelist, int nchanges, struct kevent_qos_s* eventlist,
 	int nevents, void* data_out, unsigned long* data_available, unsigned int flags);
 
@@ -120,8 +126,8 @@ long sys_kevent_id(unsigned long long id, const struct kevent_qos_s* changelist,
 static struct wq_kevent_data* asked;
 static int batch(void) { return asked != NULL && STARTING(asked) ? asked->nevents : 0; }
 long sys_workq_kernreturn(int options, void* item, int affinity, int prio) { asked = item; return 0; }
-int sem_down(int* sem, int timeout) { abort(); }
-void sem_up(int* sem) { abort(); }
+int sem_down(int* sem, int timeout) { if (--*sem < 0) abort(); return 1; }
+void sem_up(int* sem) { ++*sem; }
 bool wq_sync_wait_begin(void) { abort(); }
 void wq_sync_wait_end(void) { abort(); }
 void wq_sync_wait(int* sem, const bool* woken) { abort(); }
@@ -160,11 +166,33 @@ static int next_batch(void)
 	return batch();
 }
 
+/* An event of a source on no workloop, while no worker has it yet */
+static int outside(int deletion)
+{
+	struct kevent_qos_s ch = knote(EV_ADD | EV_ENABLE), event = knote(0);
+	struct kevent64_s receipt;
+
+	answer = 0;
+	wq_apply_changes(&ch, 1, &receipt, 0);
+	wq_deliver(&event, 1, 0);
+	ch = knote(EV_DELETE);
+	answer = deletion;
+	wq_apply_changes(&ch, 1, &receipt, 0);
+	/* any other error leaves the knote as it was */
+	const int wanted = deletion == 0 || deletion == ENOENT ? 0 : 1;
+	expect("events of a batch after the deletion", batch(), wanted);
+	if (wanted && !failed)
+		expect("its flags", asked->events[0].flags, SOURCE | (deletion == EINPROGRESS ? EV_ONESHOT : 0));
+	return failed;
+}
+
 int main(int argc, char** argv)
 {
 	const int deletion = atoi(argv[1]);
 	struct kevent_qos_s event = knote(0);
 
+	if (argc > 2)
+		return outside(deletion);
 	expect("add", change(EV_ADD | EV_ENABLE, 0), 0);
 	wl_post_event(QUEUE, &event);
 	expect("a worker's events", batch(), 1);
@@ -178,12 +206,19 @@ int main(int argc, char** argv)
 		expect("delete again", change(EV_DELETE, deletion), deletion);
 	expect("events after the deletion", next_batch(), deletion == EINPROGRESS ? 1 : 0);
 
-	if (deletion == EINPROGRESS) {
+	if (deletion == EINPROGRESS && !failed) {
+		expect("the last event's flags", asked->events[0].flags, SOURCE | EV_ONESHOT);
 		/* the owner has it and ends the source: what comes now is for nobody */
 		wl_post_event(QUEUE, &event);
 		expect("the owner's delete", change(EV_DELETE | EV_ENABLE, 0), 0);
 		wl_post_event(QUEUE, &event);
 		expect("events after the end", next_batch(), 0);
+
+		/* a new source in the same place has nothing of it */
+		expect("add again", change(EV_ADD | EV_ENABLE, 0), 0);
+		wl_post_event(QUEUE, &event);
+		expect("a worker's events", batch(), 1);
+		expect("the new source's flags", asked->events[0].flags, SOURCE);
 	}
 	return failed;
 }
@@ -204,8 +239,8 @@ class DeferredDelete(unittest.TestCase):
     def tearDownClass(cls):
         cls.tmp.cleanup()
 
-    def check(self, answer):
-        run = subprocess.run([str(self.binary), str(answer)], capture_output=True, text=True, timeout=20)
+    def check(self, answer, *where):
+        run = subprocess.run([str(self.binary), str(answer), *where], capture_output=True, text=True, timeout=20)
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr[-3000:])
 
     def test_deferred_delete_keeps_the_event(self):
@@ -215,6 +250,11 @@ class DeferredDelete(unittest.TestCase):
         for answer in (0, 2, 9, 12):  # deleted, ENOENT, EBADF, ENOMEM
             with self.subTest(answer=answer):
                 self.check(answer)
+
+    def test_event_outside_of_a_workloop(self):
+        for answer in (115, 0, 2, 9):
+            with self.subTest(answer=answer):
+                self.check(answer, 'outside')
 
 
 if __name__ == '__main__':
