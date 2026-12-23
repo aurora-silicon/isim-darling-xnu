@@ -66,9 +66,13 @@ HARNESS = r'''
 #define EV_DISPATCH 0x0080
 #define EV_UDATA_SPECIFIC 0x0100
 #define EV_ERROR 0x4000
+#define EVFILT_READ (-1)
+#define EVFILT_WRITE (-2)
 #define EVFILT_VNODE (-4)
 #define EVFILT_TIMER (-7)
 #define EVFILT_MACHPORT (-8)
+#define EVFILT_SOCK (-13)
+#define EVFILT_EXCEPT (-15)
 #define EVFILT_WORKLOOP (-17)
 #define NOTE_WL_THREAD_REQUEST 0x00000001
 #define NOTE_WL_SYNC_WAIT 0x00000004
@@ -93,6 +97,7 @@ typedef pthread_mutex_t libsimple_lock_t;
 #define LIBSIMPLE_LOCK_INITIALIZER PTHREAD_MUTEX_INITIALIZER
 #define libsimple_lock_lock pthread_mutex_lock
 #define libsimple_lock_unlock pthread_mutex_unlock
+#define libsimple_lock_init(lock) pthread_mutex_init(lock, NULL)
 #define libsimple_once(...) ((void) 0)
 #define darling_foreign_libsystem() true
 #define is_sync_ipc(change) false
@@ -303,13 +308,49 @@ static int many(int unused)
 	return failed;
 }
 
+/* A file is closed: its sources are gone, and only they. Then the process is forked */
+static int closed(int file)
+{
+	static const int files[] = { EVFILT_READ, EVFILT_WRITE, EVFILT_VNODE, EVFILT_SOCK, EVFILT_EXCEPT };
+	struct kevent_qos_s ev, port = source(EVFILT_MACHPORT, file, 0x100);
+
+	expect("add", say(port, EV_ADD | EV_ENABLE, 0), 0);
+	for (int i = 0; i < 400; i++)
+		say(source(files[i % 5], file + i / 5 % 2, 0x1000 + i), EV_ADD | EV_ENABLE, 0);
+	wq_qos_closed_fd(file);
+	for (int i = 0; i < 400; i++) {
+		ev = source(files[i % 5], file + i / 5 % 2, 0x1000 + i);
+		expect("a file's source is live", wq_knote_live(&ev), i / 5 % 2);
+	}
+	expect("the port's source is live", wq_knote_live(&port), 1);
+
+	/* another thread has the lock while this one forks */
+	libsimple_lock_lock(&wq_qos_lock);
+	wq_qos_atfork_child();
+	wq_qos_closed_fd(file + 1);
+	expect("the parent's source is live in a child", wq_knote_live(&port), 0);
+	for (int i = 0; i < 1000; i++) {
+		ev = source(files[i % 5], i, 0x1000 + i);
+		expect("add in a child", say(ev, EV_ADD | EV_ENABLE, 0), 0);
+		expect("its source is live", wq_knote_live(&ev), 1);
+		wq_qos_closed_fd(i);
+		expect("its source is live after the close", wq_knote_live(&ev), 0);
+	}
+	return failed;
+}
+
 int main(int argc, char** argv)
 {
 	const int deletion = atoi(argv[1]);
 	struct kevent_qos_s event = knote(0);
 
-	if (argc > 2)
-		return !strcmp(argv[2], "refused") ? refused(deletion) : !strcmp(argv[2], "many") ? many(deletion) : outside(deletion);
+	if (argc > 2) {
+		static const struct { const char* name; int (*run)(int); } parts[] = { { "outside", outside }, { "refused", refused }, { "many", many }, { "closed", closed } };
+		for (unsigned i = 0; i < sizeof(parts) / sizeof(parts[0]); i++)
+			if (!strcmp(argv[2], parts[i].name))
+				return parts[i].run(deletion);
+		return 2;
+	}
 	expect("add", change(EV_ADD | EV_ENABLE, 0), 0);
 	wl_post_event(QUEUE, &event);
 	expect("a worker's events", batch(), 1);
@@ -380,6 +421,9 @@ class DeferredDelete(unittest.TestCase):
 
     def test_any_number_of_sources(self):
         self.check(0, 'many')
+
+    def test_closed_files_and_children(self):
+        self.check(5, 'closed')
 
 
 if __name__ == '__main__':

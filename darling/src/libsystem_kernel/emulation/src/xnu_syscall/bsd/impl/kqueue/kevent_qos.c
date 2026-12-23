@@ -19,6 +19,7 @@ static int default_kq = -1;
 
 extern void* memmove(void* dst, const void* src, __SIZE_TYPE__ n);
 extern void* memcpy(void* dst, const void* src, __SIZE_TYPE__ n);
+extern void* memset(void* dst, int c, __SIZE_TYPE__ n);
 
 static void kevent_qos_to_64(const struct kevent_qos_s *ev, struct kevent64_s* ev64);
 static void kevent_64_to_qos(const struct kevent64_s* ev64, struct kevent_qos_s *ev);
@@ -229,7 +230,20 @@ static uint32_t* wq_qos_heads = wq_qos_first_heads;
 static uint32_t wq_qos_size = WQ_QOS_FIRST; // places, and chains: a power of 2
 static uint32_t wq_qos_top; // places that were ever used
 static uint32_t wq_qos_free;
+static uint32_t wq_qos_files; // entries whose ident is the number of an open file
 static libsimple_lock_t wq_qos_lock = LIBSIMPLE_LOCK_INITIALIZER;
+
+// The filters whose ident is the number of an open file
+static const int16_t wq_file_filters[] = { EVFILT_READ, EVFILT_WRITE, EVFILT_VNODE, EVFILT_SOCK, EVFILT_EXCEPT };
+#define WQ_FILE_FILTERS (sizeof(wq_file_filters) / sizeof(wq_file_filters[0]))
+
+static uint32_t wq_is_file(int16_t filter)
+{
+	for (unsigned i = 0; i < WQ_FILE_FILTERS; i++)
+		if (wq_file_filters[i] == filter)
+			return 1;
+	return 0;
+}
 
 static uint32_t* wq_qos_chain(uint64_t ident, int16_t filter)
 {
@@ -310,6 +324,7 @@ static void wq_qos_free_locked(struct wq_knote_qos* e)
 	while (*at != n)
 		at = &wq_qos_table[*at - 1].next;
 	*at = e->next;
+	__atomic_fetch_sub(&wq_qos_files, wq_is_file(e->filter), __ATOMIC_RELAXED);
 	e->filter = 0;
 	e->next = wq_qos_free;
 	wq_qos_free = n;
@@ -354,6 +369,7 @@ static enum wq_qos_change wq_qos_record(const struct kevent_qos_s* ch, uint64_t 
 				.kq_ident = wl_kq_ident(workloop, ch),
 			};
 			wq_qos_link_locked(e);
+			__atomic_fetch_add(&wq_qos_files, wq_is_file(e->filter), __ATOMIC_RELAXED);
 			what = WQ_QOS_MADE;
 		}
 	}
@@ -370,6 +386,37 @@ static void wq_qos_forget(const struct kevent_qos_s* ch)
 	if (e != NULL && e->udata == ch->udata)
 		wq_qos_free_locked(e);
 	libsimple_lock_unlock(&wq_qos_lock);
+}
+
+// x86Sim: a file is about to be closed. Its knotes end with it (kqueue_closed_fd), and nobody has to delete them.
+void wq_qos_closed_fd(int fd)
+{
+	if (__atomic_load_n(&wq_qos_files, __ATOMIC_RELAXED) == 0)
+		return;
+	libsimple_lock_lock(&wq_qos_lock);
+	for (unsigned i = 0; i < WQ_FILE_FILTERS; i++)
+	{
+		uint32_t next;
+		for (uint32_t n = *wq_qos_chain(fd, wq_file_filters[i]); n != 0; n = next)
+		{
+			struct wq_knote_qos* e = &wq_qos_table[n - 1];
+			next = e->next;
+			if (e->ident == (uint64_t) fd && e->filter == wq_file_filters[i])
+				wq_qos_free_locked(e);
+		}
+	}
+	libsimple_lock_unlock(&wq_qos_lock);
+}
+
+// x86Sim: a child has none of its parent's kqueues. Another thread may have had the lock when the process was forked.
+void wq_qos_atfork_child(void)
+{
+	libsimple_lock_init(&wq_qos_lock);
+	memset(wq_qos_first_heads, 0, sizeof(wq_qos_first_heads));
+	wq_qos_table = wq_qos_first;
+	wq_qos_heads = wq_qos_first_heads;
+	wq_qos_size = WQ_QOS_FIRST;
+	wq_qos_top = wq_qos_free = wq_qos_files = 0;
 }
 
 /*
@@ -1385,5 +1432,13 @@ long sys_kevent_id(unsigned long long id, const struct kevent_qos_s *changelist,
 			void* data_out, unsigned long* data_available, unsigned int flags)
 {
 	return -ENOSYS;
+}
+
+void wq_qos_closed_fd(int fd)
+{
+}
+
+void wq_qos_atfork_child(void)
+{
 }
 #endif

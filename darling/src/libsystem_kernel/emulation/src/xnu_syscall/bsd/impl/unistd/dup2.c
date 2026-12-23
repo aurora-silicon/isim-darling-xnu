@@ -60,6 +60,7 @@ long sys_dup2(int fd_from, int fd_to)
 		// fd_to was closed, as by close(): its knotes go (XNU's dup2() closes it with knote_fdclose())
 		if (fd_from != fd_to) {
 			socket_tables_replaced(fd_to, replacing);
+			wq_qos_closed_fd(fd_to); // x86Sim
 			kqueue_closed_fd(fd_to);
 		}
 		kqueue_dup(fd_from, fd_to);

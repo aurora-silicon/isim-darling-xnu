@@ -57,6 +57,7 @@ static void kqueue_child_reset_resolve(void)
 
 static void kqueue_child_reset_all(void)
 {
+	wq_qos_atfork_child();
 	kqueue_atfork_child_reset();
 	if (sim_kqueue_child_reset)
 		sim_kqueue_child_reset();

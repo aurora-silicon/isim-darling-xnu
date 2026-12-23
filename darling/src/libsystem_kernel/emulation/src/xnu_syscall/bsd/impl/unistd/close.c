@@ -47,6 +47,7 @@ long sys_close_nocancel(int fd)
 
 	// Drop libkqueue's registrations for this number before releasing it: once it is
 	// released, another thread can get the same number and register it with a kqueue.
+	wq_qos_closed_fd(fd); // x86Sim
 	kqueue_closed_fd(fd);
 
 	ret = LINUX_SYSCALL1(__NR_close, fd);
