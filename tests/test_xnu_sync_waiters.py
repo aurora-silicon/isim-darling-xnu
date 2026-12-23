@@ -41,9 +41,11 @@ def emulation():
         part(workq, 'static int extract_wq_flags(', '#define __PTHREAD_PRIORITY_CBIT_USER_INTERACTIVE').replace(
             'sem_down(&me.sem, 15)', 'sem_down(&me.sem, idle_seconds)'),
         *(l for l in kevent.splitlines() if l.startswith('#define WQ_KEVENT_')),
+        part(kevent, 'void kevent_64_to_qos(const struct kevent64_s* ev64, struct kevent_qos_s *ev)\n', '#ifndef VARIANT_DYLD'),
         part(kevent, 'struct wq_batch_slot\n', 'extern void sigexc_setup2(void);'),
         part(kevent, '#define WL_EVENTS ', 'static int wl_log_fd'),
         part(kevent, 'static struct workloop* wl_get_locked(', '#else\nlong sys_kevent_id('),
+        part(kevent, 'static void* wq_kevent_manager(void* unused)\n', '#endif\n'),
     ])
 
 
@@ -68,6 +70,7 @@ HARNESS = r'''
 #define EV_DELETE 0x0002
 #define EV_ENABLE 0x0004
 #define EV_DISABLE 0x0008
+#define EV_ONESHOT 0x0010
 #define EV_RECEIPT 0x0040
 #define EV_ERROR 0x4000
 #define NOTE_WL_THREAD_REQUEST 0x00000001
@@ -83,7 +86,9 @@ HARNESS = r'''
 #define EV_EXTIDX_WL_VALUE 3
 #define EV_UDATA_SPECIFIC 0x0100
 #define EVFILT_READ (-1)
+#define EVFILT_TIMER (-7)
 #define EVFILT_WORKLOOP (-17)
+#define KEVENT_FLAG_PARKING 0x10
 #define KEVENT_FLAG_ERROR_EVENTS 0x20
 #define KEVENT_FLAG_WORKLOOP 0x400
 #define _PTHREAD_PRIORITY_OVERCOMMIT_FLAG 0x80000000u
@@ -94,7 +99,7 @@ HARNESS = r'''
 
 struct kevent_qos_s { uint64_t ident; int16_t filter; uint16_t flags; int32_t qos; uint64_t udata;
 	uint32_t fflags, xflags; int64_t data; uint64_t ext[4]; };
-struct kevent64_s { uint16_t flags; int64_t data; };
+struct kevent64_s { uint64_t ident; int16_t filter; uint16_t flags; uint32_t fflags; int64_t data; uint64_t udata, ext[2]; };
 
 typedef pthread_mutex_t libsimple_lock_t;
 #define LIBSIMPLE_LOCK_INITIALIZER PTHREAD_MUTEX_INITIALIZER
@@ -138,7 +143,7 @@ static void __simple_printf(const char* format, ...)
 static bool deleted[SOURCES];
 static bool wq_knote_live(const struct kevent_qos_s* event)
 {
-	return !__atomic_load_n(&deleted[event->ident], __ATOMIC_ACQUIRE);
+	return event->ident < SOURCES && !__atomic_load_n(&deleted[event->ident], __ATOMIC_ACQUIRE);
 }
 static int wq_apply_changes(const struct kevent_qos_s* changes, int n, struct kevent64_s* results, uint64_t workloop)
 {
@@ -151,6 +156,14 @@ static int wq_apply_changes(const struct kevent_qos_s* changes, int n, struct ke
 #define libsimple_once(...) ((void) 0)
 bool darling_x86sim_arm64;
 static int idle_seconds = 15;
+/* The workq kqueue: one timer, and events of sources, each read alone. An event's udata is its queue */
+static int default_kq = 3;
+static long sys_kevent64(int kq, const struct kevent64_s* changes, int nchanges, struct kevent64_s* events, int nevents,
+	unsigned int flags, const struct timespec* timeout);
+static uint32_t wq_qos_lookup(struct kevent_qos_s* event, uint64_t* workloop) { *workloop = event->udata; return 0; }
+static void sigexc_setup2(void) { }
+static void* darling_foreign_hook(const char* name) { return !strcmp(name, "pthread_create") ? pthread_create : NULL; }
+#define wq_dbg_event(...) ((void) 0)
 struct wq_kevent_data;
 static void wl_returned(struct wq_kevent_data* data);
 long sys_kevent_id(unsigned long long id, const struct kevent_qos_s* changelist, int nchanges, struct kevent_qos_s* eventlist,
@@ -273,6 +286,7 @@ static void* detached(void* (*body)(void*), void* arg)
 	return NULL;
 }
 
+static void (*item_does)(void); /* instead of waiting for the queue */
 static int items, item_flags, needed_ran; /* blocks on the global queue */
 static bool need, hold; /* hold: a serial queue's block runs until go_on */
 static int go_on, go_item;
@@ -339,6 +353,8 @@ static void* worker_runs(void)
 				sem_down(&go_item, -1);
 			if (left == 1 && __atomic_load_n(&need, __ATOMIC_ACQUIRE))
 				__atomic_store_n(&needed_ran, 1, __ATOMIC_RELEASE);
+			else if (__atomic_load_n(&item_does, __ATOMIC_ACQUIRE))
+				__atomic_load_n(&item_does, __ATOMIC_ACQUIRE)();
 			else if (!sync_on_queue())
 				return NULL;
 		}
@@ -367,10 +383,13 @@ static void* worker(void* arg)
 }
 
 static int no_threads; /* so many can't be created */
+static void (*before_failure)(void);
 static void* start_thread(struct kevent_qos_s* events, int flags, int nevents)
 {
 	if (__atomic_load_n(&no_threads, __ATOMIC_ACQUIRE) > 0) {
 		__atomic_sub_fetch(&no_threads, 1, __ATOMIC_ACQ_REL);
+		if (before_failure)
+			before_failure();
 		return NULL;
 	}
 	struct start* s = malloc(sizeof(*s));
@@ -742,6 +761,139 @@ static int shortage(const char* where)
 	return done("a worker got the event of a deleted source", !seen[1] && all_back(WQ_MAX_THREADS, WQ_MAX_CONSTRAINED));
 }
 
+/* The same, but there is an event manager's thread, which tries again: nobody else may be held, and every request runs,
+ * also when nobody who asked, waits or returns can do that */
+static pthread_mutex_t kq_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct kevent64_s kq_timer;
+static uint64_t kq_due;
+static int kq_ident, kq_first, kq_end, kq_queues; /* events to come: kq_first to kq_end */
+static bool manager_sleeps;
+static uint64_t now(void)
+{
+	struct timespec t;
+	clock_gettime(CLOCK_MONOTONIC, &t);
+	return t.tv_sec * 1000000000ull + t.tv_nsec;
+}
+static long sys_kevent64(int kq, const struct kevent64_s* changes, int nchanges, struct kevent64_s* events, int nevents,
+	unsigned int flags, const struct timespec* timeout)
+{
+	for (int n = 0;; usleep(1000)) {
+		pthread_mutex_lock(&kq_lock);
+		if (nchanges == 1) {
+			kq_timer = *changes;
+			kq_due = now() + changes->data * 1000000;
+			events[n] = *changes;
+			events[n].flags |= EV_ERROR;
+			events[n++].data = 0;
+		} else if (timeout != NULL || !manager_sleeps) {
+			if (kq_due && now() >= kq_due) {
+				events[n++] = kq_timer;
+				kq_due = 0;
+			} else if (kq_first < kq_end) {
+				events[n++] = (struct kevent64_s) { .ident = kq_ident ? kq_ident : 1 + kq_first, .filter = EVFILT_READ,
+					.flags = EV_ADD, .udata = kq_queues ? QUEUE + 64 * (1 + kq_first) : 0 };
+				__atomic_add_fetch(&kq_first, 1, __ATOMIC_ACQ_REL);
+			}
+		}
+		pthread_mutex_unlock(&kq_lock);
+		if (n || timeout)
+			return n;
+	}
+}
+static void kq_events(int n)
+{
+	pthread_mutex_lock(&kq_lock);
+	kq_end += n;
+	pthread_mutex_unlock(&kq_lock);
+}
+static int go_on_2;
+static void asks_and_waits(void)
+{
+	__atomic_store_n(&no_threads, 1, __ATOMIC_RELEASE);
+	change(QUEUE, 0, EV_ADD | EV_ENABLE, NOTE_WL_THREAD_REQUEST);
+	wait_for(&blocks_run, 1);
+}
+static void only_waits(void)
+{
+	sem_down(&go_on_2, -1);
+}
+static void other_goes_idle(void)
+{
+	sem_up(&go_on_2);
+	for (int i = 0; i < 20000 && parked() == 0; i++)
+		usleep(500);
+}
+static void one_waits_one_asks(void)
+{
+	static int n;
+	__atomic_fetch_add(&n, 1, __ATOMIC_ACQ_REL) ? asks_and_waits() : only_waits();
+}
+static bool a_worker(void (*does)(void))
+{
+	const int before = __atomic_load_n(&workers, __ATOMIC_ACQUIRE);
+	__atomic_store_n(&item_does, does, __ATOMIC_RELEASE);
+	__atomic_store_n(&items, 1, __ATOMIC_RELEASE);
+	wq_spawn(WQ_FLAG_THREAD_OVERCOMMIT, NULL, 1);
+	const bool runs = wait_for(&workers, before + 1);
+	sem_up(&go_item); /* only now, so that this thread is not in wq_drain any more and can't help */
+	return runs;
+}
+static int retries(const char* who)
+{
+	const int lasting = 1000000;
+	hold_item = true;
+	manager_sleeps = !strcmp(who, "reader");
+	wq_start_manager(NULL);
+	if (!strcmp(who, "worker")) { /* it asks for a block, then waits for it */
+		a_worker(asks_and_waits);
+		if (!wait_for(&blocks_run, 1))
+			return done("the block did not run", false);
+	} else if (!strcmp(who, "idle")) { /* another worker goes idle just before the creation fails */
+		a_worker(one_waits_one_asks);
+		before_failure = other_goes_idle;
+		a_worker(one_waits_one_asks);
+		if (!wait_for(&blocks_run, 1) || created != 2)
+			return done("the idle worker did not run the block", false);
+	} else if (!strcmp(who, "main")) { /* the only worker waits for what the main thread does after it asked */
+		a_worker(only_waits);
+		__atomic_store_n(&no_threads, lasting, __ATOMIC_RELEASE);
+		change(QUEUE, 0, EV_ADD | EV_ENABLE, NOTE_WL_THREAD_REQUEST);
+		sem_up(&go_on_2);
+		if (!wait_for(&blocks_run, 1) || created != 1)
+			return done("the block did not run on the only worker", false);
+	} else if (!strcmp(who, "manager")) { /* the only worker waits for the second event to be read */
+		a_worker(only_waits);
+		__atomic_store_n(&no_threads, lasting, __ATOMIC_RELEASE);
+		kq_events(2);
+		if (!wait_for(&kq_first, 2))
+			return done("the event manager's thread is held", false);
+		sem_up(&go_on_2);
+		if (!wait_for(&seen[1], 1) || !wait_for(&seen[2], 1) || created != 1)
+			return done("an event was not delivered", false);
+	} else if (!strcmp(who, "reader")) { /* another thread reads the timer's event */
+		struct kevent_qos_s events[8];
+		__atomic_store_n(&no_threads, 1, __ATOMIC_RELEASE);
+		change(QUEUE, 0, EV_ADD | EV_ENABLE, NOTE_WL_THREAD_REQUEST);
+		usleep(1100000);
+		if (kevent_qos_workq_async(NULL, 0, events, 8, 0) != 0)
+			return done("it got the timer's event", false);
+		if (!wait_for(&blocks_run, 1))
+			return done("the block did not run", false);
+	} else { /* more events than there are places for batches or queues, before a thread can be created again */
+		const int n = !strcmp(who, "batches") ? WQ_BATCH_SLOTS + 10 : WL_MAX + 10;
+		kq_ident = 5, kq_queues = n > WL_MAX;
+		__atomic_store_n(&no_threads, lasting, __ATOMIC_RELEASE);
+		kq_events(n);
+		if (!wait_for(&kq_first, n > WL_MAX ? WL_MAX : WQ_BATCH_SLOTS))
+			return done("the event manager's thread is held", false);
+		usleep(100000);
+		__atomic_store_n(&no_threads, 0, __ATOMIC_RELEASE);
+		if (!wait_for(&seen[5], n))
+			return done("not every event was delivered", false);
+	}
+	return done("not all came back", all_back(WQ_MAX_THREADS, WQ_MAX_CONSTRAINED));
+}
+
 /* A thread owns a serial queue (dispatch_sync without waiting): no worker may run it until that thread ends it */
 static int owned_change(uint32_t fflags, uint64_t value)
 {
@@ -896,6 +1048,8 @@ int main(int argc, char** argv)
 		return in_order(argv[4]);
 	if (!strcmp(what, "shortage"))
 		return shortage(argv[4]);
+	if (!strcmp(what, "retries"))
+		return retries(argv[4]);
 	if (!strcmp(what, "owner"))
 		return owner(n);
 	one_asks = argc > 5 && !strcmp(argv[5], "one");
@@ -994,13 +1148,19 @@ class SyncWaiterTests(unittest.TestCase):
         # M event manager, e events, o overcommit; the pool's at a high and a low QoS, small letters: cooperative
         self.check('order', 0, 'native', 'MMeohHlL')
 
-    def test_a_thread_that_cannot_be_created_is_tried_again(self):
-        cases = ('queue', 'no queue', 'pool', 'return', 'wait')
+    def check_all(self, what, cases):
         with ThreadPoolExecutor() as pool: # they mostly sleep
-            runs = [pool.submit(self.check, 'shortage', 0, 'native', where) for where in cases]
-        for where, run in zip(cases, runs):
-            with self.subTest(request=where):
+            runs = [pool.submit(self.check, what, 0, 'native', case) for case in cases]
+        for case, run in zip(cases, runs):
+            with self.subTest(case=case):
                 run.result()
+
+    def test_a_thread_that_cannot_be_created_is_tried_again(self):
+        # without the event manager's thread
+        self.check_all('shortage', ('queue', 'no queue', 'pool', 'return', 'wait'))
+
+    def test_the_event_manager_tries_again_and_nobody_is_held(self):
+        self.check_all('retries', ('worker', 'main', 'idle', 'manager', 'reader', 'batches', 'queues'))
 
     def test_no_worker_runs_a_queue_that_a_thread_owns(self):
         for late in (0, 1):

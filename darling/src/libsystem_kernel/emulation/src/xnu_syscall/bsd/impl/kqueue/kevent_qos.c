@@ -56,7 +56,7 @@ long sys_kevent_qos(int	kq, const struct kevent_qos_s *changelist, int nchanges,
 	int rv;
 	struct kevent64_s* changelist64 = NULL;
 	struct kevent64_s* eventlist64 = NULL;
-	struct wq_kevent_data wq_kevent;
+	struct wq_kevent_data wq_kevent = {0};
 	struct timespec polling_timeout = {};
 
 	if ((kq == -1) != !!(flags & KEVENT_FLAG_WORKQ))
@@ -435,7 +435,9 @@ static void wq_deliver(struct kevent_qos_s* events, int n, int priority)
 
 	if (wq_batch_free_sem <= 0)
 		wq_dbg_line("deliver-wait-slot", n, priority, wq_batch_free_sem);
-	sem_down(&wq_batch_free_sem, -1);
+	// this is the thread that tries again when no worker could be created, and the batches in the slots may wait for one
+	while (!sem_down(&wq_batch_free_sem, 1))
+		wq_drain();
 	libsimple_lock_lock(&wq_batch_lock);
 	for (i = 0; i < WQ_BATCH_SLOTS; i++)
 	{
@@ -469,6 +471,38 @@ static void wq_deliver(struct kevent_qos_s* events, int n, int priority)
 		.returned = wq_batch_returned,
 	};
 	sys_workq_kernreturn(WQOPS_QUEUE_REQTHREAD_FOR_KEVENT, &slot->data, 1, priority);
+}
+
+// x86Sim: no thread could be created for a request (wq_drain). A timer in the workq kqueue brings the manager thread to
+// try again. Its ident is this variable's address, which no other timer there has.
+static char wq_retry_timer;
+static bool wq_manager_runs;
+
+bool wq_retry_later(void)
+{
+	struct kevent64_s ch = {
+		.ident = (uintptr_t) &wq_retry_timer,
+		.filter = EVFILT_TIMER,
+		.flags = EV_ADD | EV_ONESHOT | EV_RECEIPT,
+		.data = 1000, // ms
+	}, result;
+	struct timespec zero = {};
+
+	return __atomic_load_n(&wq_manager_runs, __ATOMIC_ACQUIRE)
+		&& sys_kevent64(default_kq, &ch, 1, &result, 1, 0, &zero) == 1 && result.data == 0;
+}
+
+// Is it that timer's event? Then it is for nobody else (and unknown to wq_knote_live)
+static bool wq_is_retry(const struct kevent64_s* ev)
+{
+	return ev->filter == EVFILT_TIMER && ev->ident == (uintptr_t) &wq_retry_timer;
+}
+
+static void wq_retry(void)
+{
+	static int never;
+	while (!wq_drain())
+		sem_down(&never, 1);
 }
 
 extern void sigexc_setup2(void);
@@ -533,6 +567,7 @@ static void* wq_kevent_manager(void* unused)
 	for (;;)
 	{
 		int i, nmgr = 0, nwork = 0;
+		bool retry = false;
 		int n = sys_kevent64(default_kq, NULL, 0, ev64, WQ_KEVENT_BATCH, 0, NULL);
 		if (n <= 0)
 		{
@@ -545,6 +580,11 @@ static void* wq_kevent_manager(void* unused)
 		{
 			struct kevent_qos_s ev;
 			uint64_t workloop;
+			if (wq_is_retry(&ev64[i]))
+			{
+				retry = true;
+				continue;
+			}
 			kevent_64_to_qos(&ev64[i], &ev);
 			// x86Sim: drop events of knotes deleted since the copyout (see wq_knote_live_locked)
 			if (!wq_knote_live(&ev))
@@ -570,6 +610,8 @@ static void* wq_kevent_manager(void* unused)
 			wq_deliver(mgr, nmgr, PTHREAD_PRIORITY_EVENT_MANAGER_FLAG);
 		if (nwork > 0)
 			wq_deliver(work, nwork, WQ_KEVENT_PRIORITY);
+		if (retry)
+			wq_retry();
 	}
 	return NULL;
 }
@@ -582,6 +624,8 @@ static void wq_start_manager(void* context)
 
 	if (create == NULL || create(&thread, NULL, wq_kevent_manager, NULL) != 0)
 		__simple_printf("kevent workq: failed to start the manager thread\n");
+	else
+		__atomic_store_n(&wq_manager_runs, true, __ATOMIC_RELEASE);
 }
 
 static long kevent_qos_workq_async(const struct kevent_qos_s* changelist, int nchanges,
@@ -620,9 +664,17 @@ static long kevent_qos_workq_async(const struct kevent_qos_s* changelist, int nc
 	{
 		struct kevent64_s* ev64 = __builtin_alloca((nevents - nout) * sizeof(struct kevent64_s));
 		int n = sys_kevent64(default_kq, NULL, 0, ev64, nevents - nout, 0, &zero);
+		bool retry = false;
 
 		for (i = 0; i < n; i++)
-			kevent_64_to_qos(&ev64[i], &eventlist[nout++]);
+		{
+			if (wq_is_retry(&ev64[i]))
+				retry = true;
+			else
+				kevent_64_to_qos(&ev64[i], &eventlist[nout++]);
+		}
+		if (retry)
+			wq_retry();
 	}
 	return nout;
 }
@@ -886,6 +938,7 @@ static void wl_wait_for_room(void)
 {
 	static int never;
 	sem_down(&never, 1);
+	wq_drain(); // it may be full of queues that no worker could be created for (see wq_deliver)
 }
 
 static void wl_post_event(uint64_t id, const struct kevent_qos_s* ev)

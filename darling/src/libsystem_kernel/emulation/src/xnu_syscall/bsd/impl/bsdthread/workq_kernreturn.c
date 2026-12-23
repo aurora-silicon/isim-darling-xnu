@@ -257,7 +257,6 @@ static void wq_slot_give(int* running, int* all)
 
 static bool wq_start_one(int flags, struct wq_kevent_data* wq_event);
 static void wq_request(int flags, struct wq_kevent_data* wq_event, int affinity);
-static bool wq_drain(void);
 static void wq_mgr_release(void);
 
 // x86Sim: a workqueue thread blocking in a workloop sync wait (dispatch_sync on a queue another thread owns) doesn't
@@ -279,7 +278,7 @@ void wq_sync_wait(int* sem, const bool* woken)
 		__atomic_add_fetch(&workq_sem, 1, __ATOMIC_ACQ_REL);
 	if (constrained)
 		__atomic_add_fetch(&workq_constrained_sem, 1, __ATOMIC_ACQ_REL);
-	// requests kept while the slots were taken start now; without a thread for one there is another try each second
+	// requests kept while the slots were taken start now; this thread tries again each second only if nobody else does
 	while (!__atomic_load_n(woken, __ATOMIC_ACQUIRE))
 		sem_down(sem, !worker || wq_drain() ? -1 : 1);
 	if (worker)
@@ -358,9 +357,7 @@ static void wq_not_started(int flags, struct wq_kevent_data* wq_event)
 	wq_slot_give(&workq_sem, &workq_all_sem);
 }
 
-// To be called after a request is kept and after a slot is given back. False: a request that could start is still kept,
-// because no thread could be created
-static bool wq_drain(void)
+bool wq_drain(void)
 {
 	for (;;)
 	{
@@ -388,7 +385,7 @@ static bool wq_drain(void)
 		if (!wq_start_one(flags, wq_event))
 		{
 			wq_not_started(flags, wq_event);
-			return false;
+			return wq_retry_later();
 		}
 	}
 }
@@ -432,8 +429,9 @@ static void wq_spawn(int flags, struct wq_kevent_data* wq_event, int affinity)
 {
 	static int never;
 	wq_request(flags, wq_event, affinity);
-	// Without a thread for it, libdispatch waits a second where it creates its threads itself, and tries again. A worker
-	// goes on: at the latest when it returns, it can run the request itself.
+	// Nobody is held if there is no thread for it: a worker may wait for what this thread does next, and only a worker
+	// that returns can help when no more threads can be created. Without the event manager's thread to try again, a
+	// thread that is no worker does so itself, as in libdispatch's own pool; a worker does when it returns.
 	while (!wq_drain() && _pthread_getspecific_direct(__PTK_DARLING_WQ_ENTRY_SP) == 0)
 		sem_down(&never, 1);
 }
@@ -618,7 +616,7 @@ long sys_workq_kernreturn(int options, void* item, int affinity, int prio)
 				wq_slot_give(&workq_constrained_sem, &workq_constrained_all_sem);
 
 			os_unfair_lock_unlock(&workq_parked_lock);
-			wq_drain(); // false: then this thread is not parked any more, but has a run itself
+			wq_drain();
 
 			// Wait until someone calls WQOPS_QUEUE_REQTHREADS
 			// and wakes us up

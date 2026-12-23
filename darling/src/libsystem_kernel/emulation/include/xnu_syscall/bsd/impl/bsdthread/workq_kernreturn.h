@@ -43,6 +43,12 @@ long sys_workq_kernreturn(int options, void* item, int affinity, int prio);
 int sem_down(int* sem, int timeout);
 void sem_up(int* sem);
 
+// x86Sim: starts kept requests while there are slots; to be called after a request is kept and after a slot is given
+// back. False: no thread could be created for one, and nobody but the caller will try again.
+bool wq_drain(void);
+// x86Sim: has the event manager's thread call wq_drain in a second (kevent_qos.c). False: it can't
+bool wq_retry_later(void);
+
 // x86Sim: a workloop sync wait (kevent_qos.c): returns when *woken is true, which is set before the semaphore is posted. A
 // workqueue thread doesn't count as running while it is blocked.
 void wq_sync_wait(int* sem, const bool* woken);
