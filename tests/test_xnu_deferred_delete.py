@@ -369,6 +369,40 @@ static int closing(int on_workloop)
 }
 
 /*
+ * A file's source on a workloop ends with an event that says so, and its file is closed. The next file has the same number,
+ * and its source the same address, but it is on no workloop
+ */
+static int followed(int error)
+{
+	struct kevent_qos_s ended = source(EVFILT_READ, 9, 0x100), next = ended;
+	struct kevent64_s receipt;
+	uint64_t workloop;
+
+	ended.flags |= EV_ADD | EV_ENABLE;
+	ended.qos = 5;
+	answer = 0;
+	wq_apply_changes(&ended, 1, &receipt, QUEUE);
+	expect("add", receipt.data, 0);
+	expect("delete", say(next, EV_DELETE, EINPROGRESS), EINPROGRESS);
+	expect("the late enable", say(next, EV_ENABLE, 0), 0);
+	ended.flags = SOURCE | EV_ONESHOT | EV_DELETE;
+	wq_deliver(&ended, 1, 0);
+	expect("a worker's events", batch(), 1);
+	wq_qos_closed_fd(9);
+	expect("and when the worker didn't start before the close", batch(), 1);
+
+	expect("add the next one", say(next, EV_ADD | EV_ENABLE, error), error);
+	expect("it is live", wq_knote_live(&next), error == 0);
+	if (error == 0) {
+		expect("its qos", wq_qos_lookup(&next, &workloop), 0);
+		expect("its workloop", workloop, 0);
+		wq_mark_last(&next, 1);
+		expect("its event's flags", next.flags, SOURCE);
+	}
+	return failed;
+}
+
+/*
  * The worker of a workloop comes back with a change that is refused, or asks for more events itself (kevent_id with room
  * for some), while the last event of a deferred delete waits. That event says so; the refused change, which goes back to
  * the worker as well, is no event and keeps the flags it had.
@@ -447,7 +481,7 @@ int main(int argc, char** argv)
 	struct kevent_qos_s event = knote(0);
 
 	if (argc > 2) {
-		static const struct { const char* name; int (*run)(int); } parts[] = { { "outside", outside }, { "refused", refused }, { "many", many }, { "closed", closed }, { "closing", closing }, { "worker", worker }, { "ended", ended } };
+		static const struct { const char* name; int (*run)(int); } parts[] = { { "outside", outside }, { "refused", refused }, { "many", many }, { "closed", closed }, { "closing", closing }, { "followed", followed }, { "worker", worker }, { "ended", ended } };
 		for (unsigned i = 0; i < sizeof(parts) / sizeof(parts[0]); i++)
 			if (!strcmp(argv[2], parts[i].name))
 				return parts[i].run(deletion);
@@ -531,6 +565,11 @@ class DeferredDelete(unittest.TestCase):
         for on_workloop in (0, 1):
             with self.subTest(on_workloop=on_workloop):
                 self.check(on_workloop, 'closing')
+
+    def test_a_source_after_one_that_ended(self):
+        for error in (0, 9):  # EBADF
+            with self.subTest(error=error):
+                self.check(error, 'followed')
 
     def test_the_last_event_beside_a_refused_change(self):
         self.check(0, 'worker')
