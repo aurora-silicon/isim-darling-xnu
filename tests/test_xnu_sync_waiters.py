@@ -214,7 +214,8 @@ static void* detached(void* (*body)(void*), void* arg)
 }
 
 static int items, item_flags, needed_ran; /* blocks on the global queue */
-static bool need;
+static bool need, hold; /* hold: a serial queue's block runs until go_on */
+static int go_on;
 struct start { int flags; struct wq_kevent_data* event; };
 
 static void* worker(void* arg)
@@ -230,6 +231,8 @@ static void* worker(void* arg)
 		grow(&constrained, &most_constrained);
 	if (s.event != NULL) {
 		__atomic_add_fetch(&blocks_run, 1, __ATOMIC_ACQ_REL);
+		if (hold)
+			sem_down(&go_on, -1);
 		s.event->nevents = 0;
 		s.event->returned(s.event);
 		if (((struct wl_batch*) ((char*) s.event->events - offsetof(struct wl_batch, events)))->id == QUEUE)
@@ -365,6 +368,24 @@ static int pool(int n, int flags, int wait, const char* extra)
 	return done("slots or entries were not given back", entries() == 0 && workq_sem == limit && workq_constrained_sem == limit_constrained);
 }
 
+/* N serial queues have a block that runs, all at once; then the same with other queues */
+static int queues(int n)
+{
+	hold = true;
+	for (int round = 0; round < 3; round++) {
+		blocks_run = 0;
+		for (int i = 0; i < n && !errors; i++)
+			change(QUEUE + 64 * (1 + i + round * n), 0, EV_ADD | EV_ENABLE, NOTE_WL_THREAD_REQUEST);
+		if (!wait_for(&blocks_run, n))
+			return done("not every queue's block runs", false);
+		for (int i = 0; i < n; i++)
+			sem_up(&go_on);
+		if (!wait_for(&workers, 0))
+			return done("stalled", false);
+	}
+	return done("queues that are idle kept their entries", wl_table_end == n);
+}
+
 /* Pairs: the wake comes before, during or after the wait, and the waiter or the waker deletes the entry */
 struct pair { int turn, back; uint32_t name; };
 static int pairs_left, rounds = 300;
@@ -426,6 +447,8 @@ int main(int argc, char** argv)
 		return threads(n);
 	if (!strcmp(what, "pairs"))
 		return pairs(n);
+	if (!strcmp(what, "queues"))
+		return queues(n);
 	return pool(n, !strcmp(what, "serial") ? WQ_FLAG_THREAD_OVERCOMMIT : 0, atoi(argv[4]), argc > 5 ? argv[5] : "");
 }
 '''
@@ -486,6 +509,11 @@ class SyncWaiterTests(unittest.TestCase):
         for kind, limit in (('native', 128), ('translated', 88)):
             with self.subTest(kind=kind):
                 self.check('global', limit, kind, limit, 'asks')
+
+    def test_many_serial_queues_are_busy_at_once(self):
+        for n in (256, 257, 500):
+            with self.subTest(queues=n):
+                self.check('queues', n, 'native')
 
 
 if __name__ == '__main__':

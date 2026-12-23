@@ -630,7 +630,9 @@ extern void __simple_fprintf(int fd, const char* format, ...);
  *   ownership tracking.
  * A servicer that calls kevent_id with an event list receives queued events.
  */
-#define WL_MAX 256
+// x86Sim: serial queues that are busy at the same time (see wl_get_locked), more than a process has worker threads. With
+// 256, the block on the 257th busy queue ended the app.
+#define WL_MAX 1024
 #define WL_EVENTS 64
 // x86Sim: every thread of the process that waits in a dispatch_sync has an entry, whatever the queue. There were 64:
 // the 65th thread got ENOMEM and libdispatch ended the app ("Unexpected error from kevent"). Unused ones cost nothing.
@@ -672,6 +674,7 @@ struct wl_waiter
 };
 
 static struct workloop wl_table[WL_MAX];
+static int wl_table_end; // the entries from here on were never used: searches stop here
 static struct wl_waiter wl_waiters[WL_WAITERS];
 static int wl_waiters_end; // the entries from here on are unused: searches stop here
 static libsimple_lock_t wl_lock = LIBSIMPLE_LOCK_INITIALIZER;
@@ -720,7 +723,7 @@ static struct workloop* wl_get_locked(uint64_t id)
 	// _dispatch_event_loop_poke ("Unexpected error from kernel"). An idle entry (not
 	// serviced, no thread request, no queued events) is the same as no entry, so its
 	// slot can be taken by another id; the next use of its own id starts it afresh.
-	for (i = 0; i < WL_MAX; i++)
+	for (i = 0; i < wl_table_end; i++)
 	{
 		struct workloop* wl = &wl_table[i];
 		if (wl->used && wl->id == id)
@@ -728,6 +731,8 @@ static struct workloop* wl_get_locked(uint64_t id)
 		if (free_slot == NULL && (!wl->used || (!wl->servicing && !wl->has_request && wl->npending == 0 && !wl->owner)))
 			free_slot = wl;
 	}
+	if (free_slot == NULL && wl_table_end < WL_MAX)
+		free_slot = &wl_table[wl_table_end++];
 	if (free_slot == NULL)
 	{
 		WLLOG("workloop table full (id 0x%llx)\n", (unsigned long long) id);
