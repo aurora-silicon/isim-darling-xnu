@@ -8,6 +8,12 @@
 // Darling specific
 #define WQOPS_QUEUE_REQTHREAD_FOR_KEVENT  0x100020
 
+// x86Sim: batches of events that can be with a workqueue thread, or wait for one, at the same time: one of each busy
+// workloop and one in each slot of the manager (both in kevent_qos.c)
+#define WL_MAX	1024
+#define WQ_BATCH_SLOTS	48
+#define WQ_MAX_INFLIGHT	(WL_MAX + WQ_BATCH_SLOTS)
+
 struct wq_kevent_data
 {
 	struct kevent_qos_s* events;

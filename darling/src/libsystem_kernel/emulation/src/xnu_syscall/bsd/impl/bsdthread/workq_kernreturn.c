@@ -121,13 +121,9 @@ static void darling_unfair_lock_unlock(os_unfair_lock_t lock) { libsimple_lock_u
 
 static int priority_to_class(int prio);
 
-// This is horrible, but it may work
-static struct wq_kevent_data* wq_event_pending = NULL;
-
 // x86Sim: kevent batches handed to workqueue threads, matched on return by the
-// events pointer (libpthread passes the same keventlist back). The single
-// wq_event_pending above gets overwritten by ordinary thread requests.
-#define WQ_MAX_INFLIGHT	(WQ_MAX_THREADS + WQ_MAX_LENT) // a waiting thread that gave up its slot can have one, too
+// events pointer (libpthread passes the same keventlist back). There is room for
+// every one there can be (kevent_qos.c checks that).
 static struct wq_kevent_data* wq_events_inflight[WQ_MAX_INFLIGHT];
 static libsimple_lock_t wq_events_inflight_lock = LIBSIMPLE_LOCK_INITIALIZER;
 
@@ -144,6 +140,8 @@ static void wq_event_inflight_add(struct wq_kevent_data* ev)
 		}
 	}
 	libsimple_lock_unlock(&wq_events_inflight_lock);
+	if (i == WQ_MAX_INFLIGHT)
+		__simple_printf("workq: no room for one more batch of events: its changes will be lost\n");
 }
 
 static struct wq_kevent_data* wq_event_inflight_take(const void* events)
@@ -384,9 +382,6 @@ static void wq_start_one(int flags, struct wq_kevent_data* wq_event)
 		os_unfair_lock_unlock(&workq_parked_lock);
 
 		// __simple_printf("Spawning a new thread, nevents=%d\n", (wq_event != NULL) ? wq_event->nevents : -1);
-		if (wq_event != NULL)
-			wq_event_pending = wq_event;
-
 		__darling_thread_create(512*1024, pthread_obj_size, wqueue_entry_point_wrapper, 0,
 				(wq_event != NULL) ? wq_event->events : NULL, flags,
 				(wq_event != NULL) ? wq_event->nevents : 0,
@@ -485,12 +480,6 @@ long sys_workq_kernreturn(int options, void* item, int affinity, int prio)
 			// __simple_printf("kevent return, obj=%p, nkevents=%d\n", wq_event, nkevents);
 
 			struct wq_kevent_data* returning = wq_event_inflight_take(keventlist);
-			if (returning == NULL)
-			{
-				returning = wq_event_pending;
-				wq_event_pending = NULL;
-			}
-
 			if (returning != NULL)
 			{
 				if (nkevents > 0 && returning->events != keventlist)
@@ -501,8 +490,8 @@ long sys_workq_kernreturn(int options, void* item, int affinity, int prio)
 				else
 					sem_up(&returning->sem);
 			}
-			else
-				__simple_printf("wq_event is NULL, something is going to get stuck forever\n");
+			else // x86Sim: there was a guess here, the last batch started: that could be another queue's
+				__simple_printf("workq: a thread returned events (%p, %d changes) of no batch\n", keventlist, nkevents);
 		}
 		case WQOPS_THREAD_RETURN:
 		{
@@ -576,9 +565,6 @@ long sys_workq_kernreturn(int options, void* item, int affinity, int prio)
 
 wakeup: // we actually want to go back into the thread to do work
 			// __simple_printf("Thread %d woken up, prio=%d\n", thread_self, me.flags & WQ_FLAG_THREAD_PRIOMASK);
-
-			if (me.event)
-				wq_event_pending = me.event;
 
 resume_thread: // we want the thread to resume, but it might be just to die
 			// reset stack and call entry point again with WQ_FLAG_THREAD_REUSE

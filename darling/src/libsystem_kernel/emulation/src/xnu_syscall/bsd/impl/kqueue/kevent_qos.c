@@ -380,7 +380,6 @@ static int wq_apply_changes(const struct kevent_qos_s* changelist, int nchanges,
 // a slot and the changes come back on the returning thread (wq_batch_returned), as workloop batches do; knotes
 // stay quiet meanwhile as before (EV_DISPATCH / EV_ONESHOT / EV_CLEAR, the event manager runs one at a time:
 // wq_mgr_claim). With every slot in use the manager waits for one as it waited for each batch before.
-#define WQ_BATCH_SLOTS 48
 struct wq_batch_slot
 {
 	struct wq_kevent_data data;
@@ -630,9 +629,8 @@ extern void __simple_fprintf(int fd, const char* format, ...);
  *   ownership tracking.
  * A servicer that calls kevent_id with an event list receives queued events.
  */
-// x86Sim: serial queues that are busy at the same time (see wl_get_locked), more than a process has worker threads. With
-// 256, the block on the 257th busy queue ended the app.
-#define WL_MAX 1024
+// WL_MAX (workq_kernreturn.h): serial queues that are busy at the same time (see wl_get_locked), more than a process has
+// worker threads. With 256, the block on the 257th busy queue ended the app.
 #define WL_EVENTS 64
 // x86Sim: every thread of the process that waits in a dispatch_sync has an entry, whatever the queue. There were 64:
 // the 65th thread got ENOMEM and libdispatch ended the app ("Unexpected error from kevent"). Unused ones cost nothing.
@@ -674,6 +672,8 @@ struct wl_waiter
 };
 
 static struct workloop wl_table[WL_MAX];
+_Static_assert(sizeof(wl_table) / sizeof(wl_table[0]) + sizeof(wq_batch_slots) / sizeof(wq_batch_slots[0]) <= WQ_MAX_INFLIGHT,
+	"every batch needs a place while it is with a thread");
 static int wl_table_end; // the entries from here on were never used: searches stop here
 static struct wl_waiter wl_waiters[WL_WAITERS];
 static int wl_waiters_end; // the entries from here on are unused: searches stop here

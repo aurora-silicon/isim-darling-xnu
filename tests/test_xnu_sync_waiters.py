@@ -6,7 +6,9 @@ libdispatch answers with a trap. A waiting workqueue thread also gives up its sl
 in workq_kernreturn.c, so that the queue it waits for can still get a thread.
 
 The tests compile both from the emulation source, with real threads and futexes, and
-run a small serial queue on them; Darling is not started.
+run a small serial queue on them; Darling is not started. Workers start, return, park
+and start again through the real workq_kernreturn; what libpthread does in between is
+the harness's.
 """
 from pathlib import Path
 import os
@@ -19,6 +21,7 @@ ROOT = Path(__file__).resolve().parents[1]
 EMU = ROOT / 'darling/src/libsystem_kernel/emulation'
 KEVENT = EMU / 'src/xnu_syscall/bsd/impl/kqueue/kevent_qos.c'
 WORKQ = EMU / 'src/xnu_syscall/bsd/impl/bsdthread/workq_kernreturn.c'
+HEADER = EMU / 'include/xnu_syscall/bsd/impl/bsdthread/workq_kernreturn.h'
 
 
 def part(source, first, last):
@@ -28,16 +31,16 @@ def part(source, first, last):
 
 def emulation():
     workq, kevent = WORKQ.read_text(), KEVENT.read_text()
-    lines = [l for l in workq.splitlines() if l.startswith(('#define WQ_MAX_', '#define WQ_FLAG_', '#define WQ_LENT_'))]
     return '\n'.join([
-        *(l for l in lines if 'WQ_MAX_INFLIGHT' not in l),
-        part(workq, 'static int workq_sem = ', 'static os_unfair_lock workq_parked_lock'),
-        part(workq, 'static bool wq_flags_constrained(', '// x86Sim: XNU runs at most one event manager thread'),
-        part(workq, 'int sem_down(int* sem, int timeout)\n{', '\n}\n') + '\n}\n',
-        part(workq, 'void sem_up(int* sem)\n{', '\n}\n') + '\n}\n',
-        part(kevent, '#define WL_MAX ', 'static int wl_log_fd'),
-        part(kevent, 'static struct workloop* wl_get_locked(', '// Drop queued events for a knote'),
-        part(kevent, '// Debounce: the change only applies', 'long sys_kevent_id('),
+        part(HEADER.read_text(), '#define WQOPS_', '#endif // WORKQ'),
+        *(l for l in workq.splitlines() if l.startswith(('#define WQ_', '#define WQOPS_', '#define WORKQ_'))),
+        part(workq, 'static int workq_sem = ', 'struct timespec\n{'),
+        part(workq, '// x86Sim: kevent batches handed to workqueue threads', 'static void rpc_guard('),
+        # an idle worker ends after 15 s: a test has it end sooner
+        part(workq, 'static int extract_wq_flags(', '#define __PTHREAD_PRIORITY_CBIT_USER_INTERACTIVE').replace(
+            'sem_down(&me.sem, 15)', 'sem_down(&me.sem, idle_seconds)'),
+        part(kevent, '#define WL_EVENTS ', 'static int wl_log_fd'),
+        part(kevent, 'static struct workloop* wl_get_locked(', '#else\nlong sys_kevent_id('),
     ])
 
 
@@ -45,6 +48,8 @@ HARNESS = r'''
 #include <errno.h>
 #include <linux/futex.h>
 #include <pthread.h>
+#include <setjmp.h>
+#include <stdarg.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -73,28 +78,36 @@ HARNESS = r'''
 #define EV_EXTIDX_WL_ADDR 1
 #define EV_EXTIDX_WL_MASK 2
 #define EV_EXTIDX_WL_VALUE 3
-#define WQOPS_QUEUE_REQTHREAD_FOR_KEVENT 0x100020
+#define EV_UDATA_SPECIFIC 0x0100
+#define EVFILT_WORKLOOP (-17)
+#define KEVENT_FLAG_ERROR_EVENTS 0x20
+#define KEVENT_FLAG_WORKLOOP 0x400
+#define _PTHREAD_PRIORITY_OVERCOMMIT_FLAG 0x80000000u
+#define _PTHREAD_PRIORITY_EVENT_MANAGER_FLAG 0x02000000u
+#define _PTHREAD_PRIORITY_COOPERATIVE_FLAG 0x08000000u
+#define _pthread_priority_thread_qos(priority) ((priority) >> 8 & 7)
 #define PTHREAD_PRIORITY_EVENT_MANAGER_FLAG 0x02000000
 #define WQ_KEVENT_PRIORITY 0x8ff
 
 struct kevent_qos_s { uint64_t ident; int16_t filter; uint16_t flags; int32_t qos; uint64_t udata;
 	uint32_t fflags, xflags; int64_t data; uint64_t ext[4]; };
-struct wq_kevent_data { struct kevent_qos_s* events; int nevents, sem, workloop, capacity;
-	void (*returned)(struct wq_kevent_data*); };
+struct kevent64_s { uint16_t flags; int64_t data; };
 
 typedef pthread_mutex_t libsimple_lock_t;
 #define LIBSIMPLE_LOCK_INITIALIZER PTHREAD_MUTEX_INITIALIZER
 #define libsimple_lock_lock pthread_mutex_lock
 #define libsimple_lock_unlock pthread_mutex_unlock
+typedef pthread_mutex_t os_unfair_lock;
+#define OS_UNFAIR_LOCK_INIT PTHREAD_MUTEX_INITIALIZER
 #define os_unfair_lock_lock pthread_mutex_lock
 #define os_unfair_lock_unlock pthread_mutex_unlock
-static pthread_mutex_t workq_parked_lock = PTHREAD_MUTEX_INITIALIZER;
-TAILQ_HEAD(tailhead, parked_thread) workq_parked_head = TAILQ_HEAD_INITIALIZER(workq_parked_head);
-struct parked_thread { int sem, flags; struct wq_kevent_data* event; TAILQ_ENTRY(parked_thread) entries; };
 
-enum { __PTK_DARLING_WQ_ENTRY_SP, __PTK_DARLING_WQ_FLAGS, SLOTS };
+typedef struct { void* stackbottom; } *dthread_t;
+enum { __PTK_DARLING_WQ_ENTRY_SP, __PTK_DARLING_WQ_FLAGS, _PTHREAD_TSD_SLOT_PTHREAD_SELF,
+	_PTHREAD_TSD_SLOT_PTHREAD_QOS_CLASS, _PTHREAD_TSD_SLOT_MACH_THREAD_SELF, SLOTS };
 static __thread uintptr_t tsd[SLOTS];
 #define _pthread_getspecific_direct(slot) tsd[slot]
+#define _pthread_setspecific_direct(slot, value) (tsd[slot] = (uintptr_t) (value))
 static __thread uint32_t my_name;
 static uint32_t wl_port_mask(uint64_t name) { return (uint32_t) name & ~3u; }
 static uint32_t wl_self(void) { return my_name; }
@@ -103,17 +116,34 @@ static int __linux_futex_reterr(int* a, int op, int v, struct timespec* t, int x
 {
 	return syscall(SYS_futex, a, op, v, t, x, y) < 0 ? -errno : 0;
 }
-int sem_down(int* sem, int timeout);
-void sem_up(int* sem);
-static struct wq_kevent_data* wq_event_pending;
+static int complaints; /* what the emulation prints */
+static void __simple_printf(const char* format, ...)
+{
+	va_list list;
+	va_start(list, format);
+	if (!__atomic_fetch_add(&complaints, 1, __ATOMIC_ACQ_REL))
+		vfprintf(stderr, format, list);
+	va_end(list);
+}
 #define wq_dbg_line(...) ((void) 0)
 #define WLTRACE(...) ((void) 0)
 #define WLLOG(...) ((void) 0)
-static void wl_returned(struct wq_kevent_data* data);
-static long sys_workq_kernreturn(int options, void* item, int affinity, int prio);
+#define is_sync_ipc(change) false
+#define wq_knote_live(event) true
+#define wq_apply_changes(...) 0
+#define darling_foreign_libsystem() true
+#define libsimple_once(...) ((void) 0)
 bool darling_x86sim_arm64;
-static void start_thread(int flags, struct wq_kevent_data* event);
-#define __darling_thread_create(stack, size, entry, a, events, flags, nevents, callbacks, b) start_thread(flags, wq_event)
+static int idle_seconds = 15;
+static char wq_batch_slots[48];
+struct wq_kevent_data;
+static void wl_returned(struct wq_kevent_data* data);
+long sys_kevent_id(unsigned long long id, const struct kevent_qos_s* changelist, int nchanges, struct kevent_qos_s* eventlist,
+	int nevents, void* data_out, unsigned long* data_available, unsigned int flags);
+static void start_thread(struct kevent_qos_s* events, int flags, int nevents);
+#define __darling_thread_create(stack, size, entry, a, events, flags, nevents, callbacks, b) start_thread(events, flags, nevents)
+static _Noreturn void start_again(struct kevent_qos_s* events, int flags, int nevents);
+#define wqueue_entry_point_asm_jump_entry_stack(self, port, stack, events, flags, nevents) start_again(events, flags, nevents)
 
 @SOURCE@
 
@@ -124,11 +154,18 @@ static pthread_mutex_t q_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct turn *q_first, **q_last = &q_first;
 static bool q_busy;
 static int errors, synced, blocks_run, waiting, workers, constrained, most_workers, most_constrained, names = 0x1000;
+static int created, ended;
+
+static struct kevent_qos_s knote(uint64_t ident, int flags, uint32_t fflags)
+{
+	return (struct kevent_qos_s) { .ident = ident, .filter = EVFILT_WORKLOOP, .flags = flags, .fflags = fflags };
+}
 
 static int change(uint64_t id, uint64_t ident, int flags, uint32_t fflags)
 {
-	struct kevent_qos_s ch = { .ident = ident, .filter = -17, .flags = flags, .fflags = fflags };
-	int err = wl_change(id, &ch);
+	struct kevent_qos_s ch = knote(ident, flags, fflags), error;
+	int n = sys_kevent_id(id, &ch, 1, &error, 1, NULL, NULL, KEVENT_FLAG_WORKLOOP | KEVENT_FLAG_ERROR_EVENTS);
+	int err = n < 0 ? -n : n ? error.data : 0;
 	if (err) {
 		if (!__atomic_fetch_add(&errors, 1, __ATOMIC_ACQ_REL))
 			fprintf(stderr, "refused: errno %d\n", err);
@@ -137,7 +174,7 @@ static int change(uint64_t id, uint64_t ident, int flags, uint32_t fflags)
 }
 
 /* The owner is done: the next in line gets the queue, a waiting thread directly, a block through a new worker. */
-static void hand_over(void)
+static bool next_in_line(struct kevent_qos_s* ch)
 {
 	pthread_mutex_lock(&q_lock);
 	struct turn* t = q_first;
@@ -147,12 +184,18 @@ static void hand_over(void)
 		q_last = &q_first;
 	pthread_mutex_unlock(&q_lock);
 	if (t == NULL)
-		return;
-	if (t->block) {
+		return false;
+	*ch = t->block ? knote(0, EV_ADD | EV_ENABLE, NOTE_WL_THREAD_REQUEST) : knote(t->name, EV_ADD | EV_ENABLE, NOTE_WL_SYNC_WAKE);
+	if (t->block)
 		free(t);
-		change(QUEUE, 0, EV_ADD | EV_ENABLE, NOTE_WL_THREAD_REQUEST);
-	} else
-		change(QUEUE, t->name, EV_ADD | EV_ENABLE, NOTE_WL_SYNC_WAKE);
+	return true;
+}
+
+static void hand_over(void)
+{
+	struct kevent_qos_s ch;
+	if (next_in_line(&ch))
+		change(QUEUE, ch.ident, ch.flags, ch.fflags);
 }
 
 static bool line_up(struct turn* t)
@@ -216,72 +259,75 @@ static void* detached(void* (*body)(void*), void* arg)
 static int items, item_flags, needed_ran; /* blocks on the global queue */
 static bool need, hold; /* hold: a serial queue's block runs until go_on */
 static int go_on;
-struct start { int flags; struct wq_kevent_data* event; };
+struct start { struct kevent_qos_s* events; int flags, nevents; };
+static __thread struct start run;
+static __thread jmp_buf entry;
 
-static void* worker(void* arg)
+/* One run of a worker, as libpthread and libdispatch do it. It ends in the kernel. */
+static void* worker_runs(void)
 {
-	struct start s = *(struct start*) arg;
-	free(arg);
-	tsd[__PTK_DARLING_WQ_ENTRY_SP] = 1;
-	tsd[__PTK_DARLING_WQ_FLAGS] = s.flags;
-	my_name = __atomic_add_fetch(&names, 4, __ATOMIC_ACQ_REL);
-	const bool counts = wq_flags_constrained(s.flags);
+	const bool counts = wq_flags_constrained(run.flags);
 	grow(&workers, &most_workers);
 	if (counts)
 		grow(&constrained, &most_constrained);
-	if (s.event != NULL) {
+	if (run.events != NULL) {
+		const uint64_t id = ((uint64_t*) run.events)[-1];
+		int changes = 0;
 		__atomic_add_fetch(&blocks_run, 1, __ATOMIC_ACQ_REL);
 		if (hold)
 			sem_down(&go_on, -1);
-		s.event->nevents = 0;
-		s.event->returned(s.event);
-		if (((struct wl_batch*) ((char*) s.event->events - offsetof(struct wl_batch, events)))->id == QUEUE)
-			hand_over();
+		change(id, 0, EV_DELETE, NOTE_WL_THREAD_REQUEST);
+		if (id == QUEUE)
+			changes = next_in_line(&run.events[0]); /* goes back with the thread */
+		__atomic_sub_fetch(&workers, 1, __ATOMIC_ACQ_REL);
+		sys_workq_kernreturn(WQOPS_THREAD_WORKLOOP_RETURN, run.events, changes, 0);
 	} else {
 		int left;
-		while ((left = __atomic_fetch_sub(&items, 1, __ATOMIC_ACQ_REL)) > 0) {
-			if (left > 1)
+		/* A worker of a global queue takes its next block, too; a serial queue's ends */
+		for (int turn = 0; (turn == 0 || counts) && (left = __atomic_fetch_sub(&items, 1, __ATOMIC_ACQ_REL)) > 0; turn++) {
+			if (left > 1 && turn == 0)
 				wq_spawn(item_flags, NULL, 1); /* as the root queue asks for one more while blocks are left */
 			if (left == 1 && __atomic_load_n(&need, __ATOMIC_ACQUIRE))
 				__atomic_store_n(&needed_ran, 1, __ATOMIC_RELEASE);
 			else if (!sync_on_queue())
 				return NULL;
 		}
-		__atomic_add_fetch(&items, 1, __ATOMIC_ACQ_REL);
+		if (counts)
+			__atomic_sub_fetch(&constrained, 1, __ATOMIC_ACQ_REL);
+		__atomic_sub_fetch(&workers, 1, __ATOMIC_ACQ_REL);
+		sys_workq_kernreturn(WQOPS_THREAD_RETURN, NULL, 0, 0);
 	}
-	if (counts)
-		__atomic_sub_fetch(&constrained, 1, __ATOMIC_ACQ_REL);
-	__atomic_sub_fetch(&workers, 1, __ATOMIC_ACQ_REL);
-	/* the run ends, as in WQOPS_THREAD_RETURN */
-	sem_up(&workq_sem);
-	if (counts) {
-		sem_up(&workq_constrained_sem);
-		wq_cpend_drain();
-	}
+	abort();
+}
+
+static void* worker(void* arg)
+{
+	static int self[4];
+	run = *(struct start*) arg;
+	free(arg);
+	tsd[__PTK_DARLING_WQ_ENTRY_SP] = 1;
+	tsd[_PTHREAD_TSD_SLOT_PTHREAD_SELF] = (uintptr_t) self;
+	my_name = __atomic_add_fetch(&names, 4, __ATOMIC_ACQ_REL);
+	setjmp(entry); /* a worker that is used again comes back here */
+	tsd[__PTK_DARLING_WQ_FLAGS] = run.flags;
+	if (run.nevents != WORKQ_EXIT_THREAD_NKEVENT)
+		return worker_runs();
+	__atomic_add_fetch(&ended, 1, __ATOMIC_ACQ_REL);
 	return NULL;
 }
 
-static void start_thread(int flags, struct wq_kevent_data* event)
+static void start_thread(struct kevent_qos_s* events, int flags, int nevents)
 {
 	struct start* s = malloc(sizeof(*s));
-	*s = (struct start) { flags, event };
+	*s = (struct start) { events, flags, nevents };
+	__atomic_add_fetch(&created, 1, __ATOMIC_ACQ_REL);
 	detached(worker, s);
 }
 
-static long sys_workq_kernreturn(int options, void* item, int affinity, int prio)
+static _Noreturn void start_again(struct kevent_qos_s* events, int flags, int nevents)
 {
-	(void) options; (void) prio;
-	wq_spawn(WQ_FLAG_THREAD_WORKLOOP, item, affinity);
-	return 0;
-}
-
-static void wl_returned(struct wq_kevent_data* data)
-{
-	struct workloop* wl = (struct workloop*) ((char*) data - offsetof(struct workloop, data));
-	libsimple_lock_lock(&wl_lock);
-	wl->servicing = false;
-	wl->has_request = false;
-	libsimple_lock_unlock(&wl_lock);
+	run = (struct start) { events, flags, nevents };
+	longjmp(entry, 1);
 }
 
 static void* plain(void* arg)
@@ -313,13 +359,50 @@ static int entries(void)
 	return n;
 }
 
+static int in_flight(void)
+{
+	int n = 0;
+	libsimple_lock_lock(&wq_events_inflight_lock);
+	for (int i = 0; i < WQ_MAX_INFLIGHT; i++)
+		n += wq_events_inflight[i] != NULL;
+	libsimple_lock_unlock(&wq_events_inflight_lock);
+	return n;
+}
+
+static int parked(void)
+{
+	struct parked_thread* t;
+	int n = 0;
+	os_unfair_lock_lock(&workq_parked_lock);
+	TAILQ_FOREACH(t, &workq_parked_head, entries)
+		n++;
+	os_unfair_lock_unlock(&workq_parked_lock);
+	return n;
+}
+
 static int done(const char* what, bool ok)
 {
-	printf("%s; %d synced, %d blocks, %d refused, %d entries left; at most %d workers, %d constrained; slots %d and %d\n",
-		ok ? "ok" : what, synced, blocks_run, errors, entries(), most_workers, most_constrained,
-		__atomic_load_n(&workq_sem, __ATOMIC_ACQUIRE), __atomic_load_n(&workq_constrained_sem, __ATOMIC_ACQUIRE));
+	if (ok && complaints)
+		what = "the emulation complained", ok = false;
+	printf("%s; %d synced, %d blocks, %d refused, %d entries left; at most %d workers, %d constrained; %d created, %d parked; "
+		"slots %d and %d; %d batches with threads\n",
+		ok ? "ok" : what, synced, blocks_run, errors, entries(), most_workers, most_constrained, created, parked(),
+		__atomic_load_n(&workq_sem, __ATOMIC_ACQUIRE), __atomic_load_n(&workq_constrained_sem, __ATOMIC_ACQUIRE), in_flight());
 	fflush(stdout);
 	_exit(!ok);
+}
+
+/* The workers are back: all parked, every slot free, and no batch is with one */
+static bool all_back(int limit, int limit_constrained)
+{
+	for (int i = 0; i < 20000; i++) {
+		if (parked() + __atomic_load_n(&ended, __ATOMIC_ACQUIRE) == __atomic_load_n(&created, __ATOMIC_ACQUIRE)
+				&& __atomic_load_n(&workq_sem, __ATOMIC_ACQUIRE) == limit
+				&& __atomic_load_n(&workq_constrained_sem, __ATOMIC_ACQUIRE) == limit_constrained)
+			return in_flight() == 0;
+		usleep(500);
+	}
+	return false;
 }
 
 /* N plain threads wait for a queue at once */
@@ -364,29 +447,49 @@ static int pool(int n, int flags, int wait, const char* extra)
 	hand_over();
 	if (!wait_for(&synced, n) || !wait_for(&blocks_run, 1) || !wait_for(&workers, 0))
 		return done("stalled", false);
-	usleep(20000);
-	return done("slots or entries were not given back", entries() == 0 && workq_sem == limit && workq_constrained_sem == limit_constrained);
+	return done("slots or entries were not given back", all_back(limit, limit_constrained) && entries() == 0);
 }
 
-/* N serial queues have a block that runs, all at once; then the same with other queues */
-static int queues(int n)
+/* N serial queues have a block at the same time, each from a thread of its own; as many as there are slots run at once.
+ * Then the same queues again, on the same workers, then other queues. */
+static int asked, one_asks;
+static void* asker(void* id)
 {
+	__atomic_add_fetch(&asked, 1, __ATOMIC_ACQ_REL);
+	change((uintptr_t) id, 0, EV_ADD | EV_ENABLE, NOTE_WL_THREAD_REQUEST);
+	return NULL;
+}
+static int queues(int n, int idle)
+{
+	const int at_once = n < WQ_MAX_THREADS ? n : WQ_MAX_THREADS;
 	hold = true;
+	if (idle)
+		idle_seconds = idle;
 	for (int round = 0; round < 3; round++) {
-		blocks_run = 0;
-		for (int i = 0; i < n && !errors; i++)
-			change(QUEUE + 64 * (1 + i + round * n), 0, EV_ADD | EV_ENABLE, NOTE_WL_THREAD_REQUEST);
-		if (!wait_for(&blocks_run, n))
+		blocks_run = asked = 0;
+		for (int i = 0; i < n && !errors; i++) {
+			void* id = (void*) (uintptr_t) (QUEUE + 64 * (1 + i + (round == 2) * n));
+			if (one_asks)
+				asker(id);
+			else
+				detached(asker, id);
+		}
+		if (!wait_for(&asked, n) || !wait_for(&blocks_run, at_once))
 			return done("not every queue's block runs", false);
+		usleep(200000); /* so that those without a slot have asked */
+		if (!idle && created > at_once)
+			return done("parked workers were not used again", false);
 		for (int i = 0; i < n; i++)
 			sem_up(&go_on);
-		if (!wait_for(&workers, 0))
+		if (!wait_for(&blocks_run, n) || !wait_for(&workers, 0) || !all_back(WQ_MAX_THREADS, WQ_MAX_CONSTRAINED) || blocks_run != n)
 			return done("stalled", false);
+		if (idle && !wait_for(&ended, created))
+			return done("idle workers did not end", false);
 	}
-	return done("queues that are idle kept their entries", wl_table_end == n);
+	return done("queues that are idle kept their entries", wl_table_end <= n);
 }
 
-/* Pairs: the wake comes before, during or after the wait, and the waiter or the waker deletes the entry */
+/* Pairs: the wake comes before, during or after the wait; the waiter deletes the entry */
 struct pair { int turn, back; uint32_t name; };
 static int pairs_left, rounds = 300;
 static void* pair_waits(void* arg)
@@ -428,6 +531,53 @@ static int pairs(int n)
 	return done("a wake was lost", wait_for(&pairs_left, 0) && entries() == 0);
 }
 
+/* N threads wait and their entries are deleted meanwhile, as libdispatch does to cancel a waiter: each comes back and
+ * nothing stays, so that its next wait waits again */
+static int returned, once_more;
+static void* waits_twice(void* name)
+{
+	my_name = (uintptr_t) name;
+	change(QUEUE, my_name, EV_ADD | EV_ENABLE, NOTE_WL_SYNC_WAIT);
+	__atomic_add_fetch(&returned, 1, __ATOMIC_ACQ_REL);
+	sem_down(&once_more, -1);
+	change(QUEUE, my_name, EV_ADD | EV_ENABLE, NOTE_WL_SYNC_WAIT);
+	change(QUEUE, my_name, EV_DELETE, NOTE_WL_SYNC_WAKE);
+	__atomic_add_fetch(&returned, 1, __ATOMIC_ACQ_REL);
+	return NULL;
+}
+static bool all_wait(int n)
+{
+	for (int i = 0; i < 20000; i++) {
+		int blocked = 0;
+		libsimple_lock_lock(&wl_lock);
+		for (int k = 0; k < WL_WAITERS; k++)
+			blocked += wl_waiters[k].used && wl_waiters[k].blocked;
+		libsimple_lock_unlock(&wl_lock);
+		if (blocked == n)
+			return true;
+		usleep(500);
+	}
+	return false;
+}
+static int cancels(int n)
+{
+	for (int i = 0; i < n; i++)
+		detached(waits_twice, (void*) (uintptr_t) (0x1000 + 4 * i));
+	if (!all_wait(n))
+		return done("not all threads wait", false);
+	for (int i = 0; i < n; i++)
+		change(QUEUE, 0x1000 + 4 * i, EV_DELETE, NOTE_WL_SYNC_WAKE);
+	if (!wait_for(&returned, n) || entries() != 0)
+		return done("a deleted waiter did not come back or kept its entry", false);
+	for (int i = 0; i < n; i++)
+		sem_up(&once_more);
+	if (!all_wait(n) || returned != n)
+		return done("a wait after a deleted one did not wait", false);
+	for (int i = 0; i < n; i++)
+		change(QUEUE, 0x1000 + 4 * i, EV_ADD, NOTE_WL_SYNC_WAKE);
+	return done("a wake was lost", wait_for(&returned, 2 * n) && entries() == 0);
+}
+
 static void* watchdog(void* arg)
 {
 	(void) arg;
@@ -447,8 +597,10 @@ int main(int argc, char** argv)
 		return threads(n);
 	if (!strcmp(what, "pairs"))
 		return pairs(n);
+	if (!strcmp(what, "cancels"))
+		return cancels(n);
 	if (!strcmp(what, "queues"))
-		return queues(n);
+		return queues(n, atoi(argv[4]));
 	return pool(n, !strcmp(what, "serial") ? WQ_FLAG_THREAD_OVERCOMMIT : 0, atoi(argv[4]), argc > 5 ? argv[5] : "");
 }
 '''
@@ -462,7 +614,7 @@ class SyncWaiterTests(unittest.TestCase):
         source = Path(cls.tmp.name) / 'waiters.c'
         source.write_text(HARNESS.replace('@SOURCE@', emulation()))
         cls.binary = Path(cls.tmp.name) / 'waiters'
-        subprocess.run(['cc', '-std=gnu11', '-O1', '-w', '-pthread', '-o', str(cls.binary), str(source)], check=True)
+        subprocess.run(['cc', '-std=gnu11', '-O1', '-w', '-Wno-int-conversion', '-pthread', '-o', str(cls.binary), str(source)], check=True)
 
     @classmethod
     def tearDownClass(cls):
@@ -510,10 +662,19 @@ class SyncWaiterTests(unittest.TestCase):
             with self.subTest(kind=kind):
                 self.check('global', limit, kind, limit, 'asks')
 
+    def test_a_waiter_that_is_deleted_comes_back(self):
+        for n in (1, 300):
+            with self.subTest(threads=n):
+                self.check('cancels', n)
+
     def test_many_serial_queues_are_busy_at_once(self):
-        for n in (256, 257, 500):
+        # 512 blocks run; with more queues than that, the batches of the others wait for a thread meanwhile
+        for n in (1, 257, 500, 600, 1000):
             with self.subTest(queues=n):
-                self.check('queues', n, 'native')
+                self.check('queues', n, 'native', 0)
+
+    def test_idle_workers_end_and_new_ones_start(self):
+        self.check('queues', 100, 'native', 1)
 
 
 if __name__ == '__main__':
