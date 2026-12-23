@@ -655,6 +655,9 @@ extern void __simple_fprintf(int fd, const char* format, ...);
 // x86Sim: every thread of the process that waits in a dispatch_sync has an entry, whatever the queue. There were 64:
 // the 65th thread got ENOMEM and libdispatch ended the app ("Unexpected error from kevent"). Unused ones cost nothing.
 #define WL_WAITERS 4096
+// x86Sim: the last of them are for wakes that come before their wait. Without a place such a wake would wait for one, and
+// it can come from a thread that gives its own back only afterwards, as every other one there may.
+#define WL_WAKES 64
 
 struct wl_batch
 {
@@ -1036,7 +1039,7 @@ static int wl_change(uint64_t id, struct kevent_qos_s* ch)
 		if (w == NULL && (ch->flags & EV_ADD) && !(ch->flags & EV_DELETE))
 		{
 			for (i = 0; i < wl_waiters_end && wl_waiters[i].used; i++);
-			if (i < WL_WAITERS)
+			if (i < (cmd == NOTE_WL_SYNC_WAKE ? WL_WAITERS : WL_WAITERS - WL_WAKES))
 			{
 				w = &wl_waiters[i];
 				*w = (struct wl_waiter) { .workloop = id, .ident = ch->ident, .used = true };
@@ -1054,7 +1057,7 @@ static int wl_change(uint64_t id, struct kevent_qos_s* ch)
 			// a blocked waiter is released and frees the entry itself
 			if (!w->woken)
 			{
-				w->woken = true;
+				__atomic_store_n(&w->woken, true, __ATOMIC_RELEASE);
 				sem_up(&w->sem);
 			}
 			if (w->blocked)
@@ -1066,7 +1069,7 @@ static int wl_change(uint64_t id, struct kevent_qos_s* ch)
 		{
 			if (!w->woken)
 			{
-				w->woken = true;
+				__atomic_store_n(&w->woken, true, __ATOMIC_RELEASE);
 				sem_up(&w->sem);
 			}
 		}

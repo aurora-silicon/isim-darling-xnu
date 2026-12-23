@@ -164,7 +164,7 @@ static _Noreturn void start_again(struct kevent_qos_s* events, int flags, int ne
 
 /* What libdispatch does with it: a serial queue whose waiters and blocks take turns, and a global queue. */
 #define QUEUE 0x100000
-struct turn { uint32_t name; bool block; struct turn* next; };
+struct turn { uint32_t name; bool block, waited; struct turn* next; };
 static pthread_mutex_t q_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct turn *q_first, **q_last = &q_first;
 static bool q_busy;
@@ -231,14 +231,16 @@ static bool sync_on_queue(void)
 {
 	struct turn me = { .name = my_name };
 	if (!line_up(&me)) {
+		me.waited = true;
 		__atomic_add_fetch(&waiting, 1, __ATOMIC_ACQ_REL);
 		if (change(QUEUE, my_name, EV_ADD | EV_ENABLE, NOTE_WL_SYNC_WAIT))
 			return false; /* the app would be gone here */
-		change(QUEUE, my_name, EV_DELETE, NOTE_WL_SYNC_WAKE);
 		__atomic_sub_fetch(&waiting, 1, __ATOMIC_ACQ_REL);
 	}
 	__atomic_add_fetch(&synced, 1, __ATOMIC_ACQ_REL);
 	hand_over();
+	if (me.waited) /* as in libdispatch, only now */
+		change(QUEUE, my_name, EV_DELETE, NOTE_WL_SYNC_WAKE);
 	return true;
 }
 
@@ -459,17 +461,50 @@ static bool all_back(int limit, int limit_constrained)
 	return false;
 }
 
+/* The first in line is one whose entry has no place in the table yet; nobody leaves the table before it is woken */
+static bool first_has_no_place(int places)
+{
+	struct turn **at, *t;
+	bool found = false;
+	for (int i = 0; i < 20000 && entries() < places; i++)
+		usleep(500);
+	pthread_mutex_lock(&q_lock);
+	libsimple_lock_lock(&wl_lock);
+	for (at = &q_first; (t = *at) != NULL && !found; at = found ? at : &t->next) {
+		found = true;
+		for (int i = 0; i < WL_WAITERS; i++)
+			found &= !wl_waiters[i].used || wl_waiters[i].ident != t->name;
+		if (found) {
+			if ((*at = t->next) == NULL)
+				q_last = at;
+			t->next = q_first;
+			q_first = t;
+		}
+	}
+	libsimple_lock_unlock(&wl_lock);
+	pthread_mutex_unlock(&q_lock);
+	return found;
+}
+
 /* N plain threads wait for a queue at once */
+#ifndef WL_WAKES
+#define WL_WAKES 0
+#endif
 static int threads(int n)
 {
+	const int places = WL_WAITERS - WL_WAKES;
 	q_busy = true;
 	for (int i = 0; i < n; i++)
 		detached(plain, NULL);
 	if (!wait_for(&waiting, n))
 		return done("not all threads could wait", false);
+	if (n > WL_WAITERS && !first_has_no_place(places))
+		return done("every thread has a place", false);
 	hand_over();
 	if (!wait_for(&synced, n) || !wait_for(&waiting, 0))
 		return done("not all threads were woken", false);
+	for (int i = 0; i < 4000 && entries(); i++)
+		usleep(500);
 	return done("entries were left", entries() == 0);
 }
 
@@ -891,7 +926,7 @@ class SyncWaiterTests(unittest.TestCase):
         return run.stdout
 
     def test_any_number_of_threads_can_wait(self):
-        # the table has room for 4,096; the others wait for a place in it
+        # the table has room for 4,096; the others wait for a place in it, and can be woken before they have one
         for n in (1, 64, 65, 80, 500, 2000, 4200):
             with self.subTest(threads=n):
                 self.check('threads', n)
