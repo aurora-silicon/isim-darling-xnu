@@ -218,6 +218,7 @@ static __attribute__((noinline)) void wqueue_enter_with_messages(void* self, int
 
 	wq_messages_fit(item, nmessages, WQ_MESSAGES_MAX, &size);
 	wq_take_messages(item, nmessages, (char*) (top - size));
+	wq_mark_last(item, nevents);
 	wqueue_entry_point_asm_jump(self, thread_port, stackaddr, item, reuse, nevents, top - size);
 }
 
@@ -240,6 +241,8 @@ static void __attribute__((noreturn)) wqueue_enter(void* self, int thread_port, 
 		wqueue_enter_with_messages(self, thread_port, stackaddr, item, reuse, nevents, top, nmessages);
 		__builtin_trap(); // (it doesn't return. A call at the very end could give the stack back first)
 	}
+	if (item != NULL && nevents > 0)
+		wq_mark_last(item, nevents);
 	wqueue_entry_point_asm_jump(self, thread_port, stackaddr, item, reuse, nevents, top);
 	__builtin_unreachable();
 }

@@ -321,9 +321,14 @@ static bool wq_knote_live(const struct kevent_qos_s* ev)
  * x86Sim: a delete that gets EINPROGRESS is deferred, and the knote ends with the event that is on its way: that event
  * says EV_ONESHOT, as XNU's last one does. Only then does libdispatch ask for the delete again once it has the event of
  * a canceled Mach channel. libkqueue marks an event that it still has. One that waits for a worker by then is marked
- * here, when the worker gets it. Not EV_DELETE: the knote is still there until its owner's delete. If the event is that
- * its port has vanished, it doesn't say so any more: in XNU the delete wins, too, and libdispatch ends the program when a
- * canceled Mach channel gets EV_VANISHED.
+ * here. Not EV_DELETE: the knote is still there until its owner's delete. If the event is that its port has vanished, it
+ * doesn't say so any more: in XNU the delete wins, too, and libdispatch ends the program when a canceled Mach channel
+ * gets EV_VANISHED.
+ *
+ * The worker's own thread looks, as the last thing before libdispatch has the event (wqueue_enter). In XNU it does so on
+ * its way out of the kernel. Only the thread that asks for the worker looked (wq_batch_starting), and until the worker was
+ * awake or created, a delete was deferred for good: libdispatch destroys the message of a canceled channel and doesn't look
+ * at the channel again without the mark. The cancellation never ended (XPC connections on the main queue: 1 of 1,400).
  */
 static void wq_delete_deferred(const struct kevent_qos_s* ch)
 {
@@ -336,7 +341,7 @@ static void wq_delete_deferred(const struct kevent_qos_s* ch)
 	libsimple_lock_unlock(&wq_qos_lock);
 }
 
-static void wq_mark_last(struct kevent_qos_s* events, int n)
+void wq_mark_last(struct kevent_qos_s* events, int n)
 {
 	struct wq_knote_qos* e;
 	int i;
@@ -1422,5 +1427,9 @@ long sys_kevent_id(unsigned long long id, const struct kevent_qos_s *changelist,
 			void* data_out, unsigned long* data_available, unsigned int flags)
 {
 	return -ENOSYS;
+}
+
+void wq_mark_last(struct kevent_qos_s* events, int n)
+{
 }
 #endif
